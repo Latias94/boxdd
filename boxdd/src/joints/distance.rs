@@ -1,436 +1,158 @@
-use crate::types::{JointId, Position};
-use crate::world::World;
 use boxdd_sys::ffi;
 
+use crate::core::global::{huge_length, linear_slop};
+use crate::{BodyId, Error, Position, Result, World};
+
 use super::JointBase;
-use crate::error::{Error, Result};
 
-fn checked_world_distance(a: Position, b: Position) -> Result<f32> {
-    let delta = b.checked_relative_to(a).map_err(|_| {
-        Error::invalid_argument(
-            "DistanceJointDef::length_from_world_points",
-            "a/b",
-            "points whose delta fits in f32 coordinates",
-        )
-    })?;
-    let length = delta.x.hypot(delta.y);
-    if length.is_finite() {
-        Ok(length)
-    } else {
-        Err(Error::invalid_argument(
-            "DistanceJointDef::length_from_world_points",
-            "a/b",
-            "points that produce a finite distance",
-        ))
+joint_definition! {
+    /// Connect two anchors with a fixed distance or a linear spring.
+    DistanceJointDef(b2DistanceJointDef, b2DefaultDistanceJointDef);
+    create_distance_joint => b2CreateDistanceJoint;
+    anchor;
+    {
+        /// Rest length in metres. Box2D clamps it to a stable minimum.
+        rest_length: positive_f32 => length,
+        /// Enable the spring. The motor and limits also require the spring to be enabled.
+        enable_spring: bool => enableSpring,
+        /// Lower spring force in newtons. Negative values allow tension.
+        lower_spring_force: f32 => lowerSpringForce,
+        /// Upper spring force in newtons. Positive values allow compression.
+        upper_spring_force: f32 => upperSpringForce,
+        spring_hertz: hertz => hertz,
+        spring_damping_ratio: damping => dampingRatio,
+        enable_limit: bool => enableLimit,
+        min_length: f32 => minLength,
+        max_length: f32 => maxLength,
+        enable_motor: bool => enableMotor,
+        max_motor_force: non_negative_f32 => maxMotorForce,
+        target_motor_speed: f32 => motorSpeed,
     }
-}
-
-// Distance joint
-#[derive(Clone, Debug)]
-/// Distance joint definition (maps to `b2DistanceJointDef`).
-///
-/// Controls distance limits, optional spring (stiffness/damping), and optional motor.
-/// Use with [`World::create_distance_joint`] or the [`World::distance`] convenience builder.
-pub struct DistanceJointDef {
-    base: JointBase,
-    length: f32,
-    enable_spring: bool,
-    lower_spring_force: f32,
-    upper_spring_force: f32,
-    hertz: f32,
-    damping_ratio: f32,
-    enable_limit: bool,
-    min_length: f32,
-    max_length: f32,
-    enable_motor: bool,
-    max_motor_force: f32,
-    motor_speed: f32,
+    validate(def) {
+        def.lower_spring_force <= def.upper_spring_force => "expected an ordered spring force range"
+    }
+    prepare(def, operation) {
+        (def.min_length, def.max_length) = ordered_limits(def.min_length, def.max_length)
+            .ok_or_else(|| Error::invalid_argument(operation, "length limits must be finite"))?;
+    }
 }
 
 impl DistanceJointDef {
-    pub fn new(base: JointBase) -> Self {
-        let default: ffi::b2DistanceJointDef = crate::core::native_defaults::distance_joint_def(
-            base.to_raw(),
-            base.length_scale().units_per_meter(),
-        );
-        Self {
-            base,
-            length: default.length,
-            enable_spring: default.enableSpring,
-            lower_spring_force: default.lowerSpringForce,
-            upper_spring_force: default.upperSpringForce,
-            hertz: default.hertz,
-            damping_ratio: default.dampingRatio,
-            enable_limit: default.enableLimit,
-            min_length: default.minLength,
-            max_length: default.maxLength,
-            enable_motor: default.enableMotor,
-            max_motor_force: default.maxMotorForce,
-            motor_speed: default.motorSpeed,
-        }
-    }
-
-    #[inline]
-    pub fn base(&self) -> &JointBase {
-        &self.base
-    }
-
-    #[inline]
-    pub(crate) fn base_mut(&mut self) -> &mut JointBase {
-        &mut self.base
-    }
-
-    #[inline]
-    pub fn target_length(&self) -> f32 {
-        self.length
-    }
-
-    #[inline]
-    pub fn spring_enabled(&self) -> bool {
-        self.enable_spring
-    }
-
-    #[inline]
-    pub fn minimum_spring_force(&self) -> f32 {
-        self.lower_spring_force
-    }
-
-    #[inline]
-    pub fn maximum_spring_force(&self) -> f32 {
-        self.upper_spring_force
-    }
-
-    #[inline]
-    pub fn spring_hertz(&self) -> f32 {
-        self.hertz
-    }
-
-    #[inline]
-    pub fn spring_damping_ratio(&self) -> f32 {
-        self.damping_ratio
-    }
-
-    #[inline]
-    pub fn limit_enabled(&self) -> bool {
-        self.enable_limit
-    }
-
-    #[inline]
-    pub fn minimum_length(&self) -> f32 {
-        self.min_length
-    }
-
-    #[inline]
-    pub fn maximum_length(&self) -> f32 {
-        self.max_length
-    }
-
-    #[inline]
-    pub fn motor_enabled(&self) -> bool {
-        self.enable_motor
-    }
-
-    #[inline]
-    pub fn maximum_motor_force(&self) -> f32 {
-        self.max_motor_force
-    }
-
-    #[inline]
-    pub fn target_motor_speed(&self) -> f32 {
-        self.motor_speed
-    }
-
-    pub(crate) fn to_raw(&self) -> ffi::b2DistanceJointDef {
-        let mut raw: ffi::b2DistanceJointDef = crate::core::native_defaults::distance_joint_def(
-            self.base.to_raw(),
-            self.base.length_scale().units_per_meter(),
-        );
-        raw.length = self.length;
-        raw.enableSpring = self.enable_spring;
-        raw.lowerSpringForce = self.lower_spring_force;
-        raw.upperSpringForce = self.upper_spring_force;
-        raw.hertz = self.hertz;
-        raw.dampingRatio = self.damping_ratio;
-        raw.enableLimit = self.enable_limit;
-        raw.minLength = self.min_length;
-        raw.maxLength = self.max_length;
-        raw.enableMotor = self.enable_motor;
-        raw.maxMotorForce = self.max_motor_force;
-        raw.motorSpeed = self.motor_speed;
-        raw
-    }
-
-    #[inline]
-    pub fn validate(&self) -> Result<()> {
-        super::check_distance_joint_def_valid(self)
-    }
-
-    /// Target distance between anchors (meters).
-    pub fn length(mut self, v: f32) -> Self {
-        self.length = v;
-        self
-    }
-    /// Enable/disable spring behavior.
-    pub fn enable_spring(mut self, flag: bool) -> Self {
-        self.enable_spring = flag;
-        self
-    }
-    /// Lower bound on spring force.
-    pub fn lower_spring_force(mut self, v: f32) -> Self {
-        self.lower_spring_force = v;
-        self
-    }
-    /// Upper bound on spring force.
-    pub fn upper_spring_force(mut self, v: f32) -> Self {
-        self.upper_spring_force = v;
-        self
-    }
-    /// Spring stiffness in Hertz.
-    pub fn hertz(mut self, v: f32) -> Self {
-        self.hertz = v;
-        self
-    }
-    /// Spring damping ratio \[0,1].
-    pub fn damping_ratio(mut self, v: f32) -> Self {
-        self.damping_ratio = v;
-        self
-    }
-    /// Enable/disable distance limits.
-    pub fn enable_limit(mut self, flag: bool) -> Self {
-        self.enable_limit = flag;
-        self
-    }
-    /// Minimum distance when limits are enabled.
-    pub fn min_length(mut self, v: f32) -> Self {
-        self.min_length = v;
-        self
-    }
-    /// Maximum distance when limits are enabled.
-    pub fn max_length(mut self, v: f32) -> Self {
-        self.max_length = v;
-        self
-    }
-    /// Enable/disable motor along the line.
-    pub fn enable_motor(mut self, flag: bool) -> Self {
-        self.enable_motor = flag;
-        self
-    }
-    /// Motor maximum force (N).
-    pub fn max_motor_force(mut self, v: f32) -> Self {
-        self.max_motor_force = v;
-        self
-    }
-    /// Motor speed (m/s) along the line.
-    pub fn motor_speed(mut self, v: f32) -> Self {
-        self.motor_speed = v;
-        self
-    }
-
-    /// Compute length from two absolute world points.
-    pub fn length_from_world_points<VA: Into<Position>, VB: Into<Position>>(
-        mut self,
-        a: VA,
-        b: VB,
+    /// Place the two anchors in world space and use their initial distance as the rest length.
+    /// Coincident anchors use Box2D's minimum rest length at creation.
+    pub fn from_world_anchors(
+        world: &World,
+        body_a: BodyId,
+        body_b: BodyId,
+        anchor_a: impl Into<Position>,
+        anchor_b: impl Into<Position>,
     ) -> Result<Self> {
-        self.length = checked_world_distance(a.into(), b.into())?;
-        Ok(self)
+        let anchor_a = anchor_a.into();
+        let anchor_b = anchor_b.into();
+        let base = JointBase::from_world_anchors(world, body_a, body_b, anchor_a, anchor_b)?;
+        let delta = anchor_b - anchor_a;
+        let length = delta.x.hypot(delta.y);
+        if !length.is_finite() {
+            return Err(Error::invalid_argument(
+                "DistanceJointDef::from_world_anchors",
+                "rest length must fit in a finite f32",
+            ));
+        }
+        Ok(Self::new(base).rest_length(length.max(f32::MIN_POSITIVE)))
+    }
+
+    #[must_use]
+    pub const fn spring_force_range(mut self, lower: f32, upper: f32) -> Self {
+        self.lower_spring_force = lower;
+        self.upper_spring_force = upper;
+        self
+    }
+
+    /// Set length limits in metres. At creation, finite bounds are clamped to Box2D's supported
+    /// range and ordered from shorter to longer.
+    #[must_use]
+    pub const fn limits(mut self, lower: f32, upper: f32) -> Self {
+        self.min_length = lower;
+        self.max_length = upper;
+        self
     }
 }
 
-// Distance joint convenience builder
-/// Fluent builder for distance joints working in world space.
-///
-/// Use `anchors_world` and `length_from_world_points` to configure anchors and
-/// target length without manually computing local frames.
-pub struct DistanceJointBuilder<'w> {
-    pub(crate) world: &'w mut World,
-    pub(crate) anchor_a_world: Option<Position>,
-    pub(crate) anchor_b_world: Option<Position>,
-    pub(crate) def: DistanceJointDef,
+fn ordered_limits(first: f32, second: f32) -> Option<(f32, f32)> {
+    if !first.is_finite() || !second.is_finite() {
+        return None;
+    }
+    let min = linear_slop();
+    let max = huge_length();
+    Some((
+        first.min(second).clamp(min, max),
+        first.max(second).clamp(min, max),
+    ))
 }
 
-impl<'w> DistanceJointBuilder<'w> {
-    /// Set world-space anchors for A and B.
-    pub fn anchors_world<VA: Into<Position>, VB: Into<Position>>(mut self, a: VA, b: VB) -> Self {
-        self.anchor_a_world = Some(a.into());
-        self.anchor_b_world = Some(b.into());
-        self
+typed_joint! {
+    Distance, DistanceJointRef, DistanceJointMut, as_distance;
+    distance_joint, distance_joint_mut;
+    get {
+        rest_length() -> f32 = b2DistanceJoint_GetRestLength;
+        is_spring_enabled() -> bool = b2DistanceJoint_IsSpringEnabled;
+        spring_hertz() -> f32 = b2DistanceJoint_GetSpringHertz;
+        spring_damping_ratio() -> f32 = b2DistanceJoint_GetSpringDampingRatio;
+        spring_force() -> f32 = b2DistanceJoint_GetSpringForce;
+        is_limit_enabled() -> bool = b2DistanceJoint_IsLimitEnabled;
+        lower_limit() -> f32 = b2DistanceJoint_GetLowerLimit;
+        upper_limit() -> f32 = b2DistanceJoint_GetUpperLimit;
+        is_motor_enabled() -> bool = b2DistanceJoint_IsMotorEnabled;
+        target_motor_speed() -> f32 = b2DistanceJoint_GetTargetMotorSpeed;
+        max_motor_force() -> f32 = b2DistanceJoint_GetMaxMotorForce;
+        current_motor_force() -> f32 = b2DistanceJoint_GetCurrentMotorForce;
+        current_length() -> f32 = b2DistanceJoint_GetCurrentLength;
     }
-    /// Set desired distance (meters).
-    pub fn length(mut self, len: f32) -> Self {
-        self.def = self.def.length(len);
-        self
+    set {
+        set_rest_length(length: positive_f32) = b2DistanceJoint_SetRestLength;
+        enable_spring(flag: bool) = b2DistanceJoint_EnableSpring;
+        set_spring_hertz(hertz: hertz) = b2DistanceJoint_SetSpringHertz;
+        set_spring_damping_ratio(ratio: damping) = b2DistanceJoint_SetSpringDampingRatio;
+        enable_limit(flag: bool) = b2DistanceJoint_EnableLimit;
+        enable_motor(flag: bool) = b2DistanceJoint_EnableMotor;
+        set_target_motor_speed(speed: f32) = b2DistanceJoint_SetTargetMotorSpeed;
+        set_max_motor_force(force: non_negative_f32) = b2DistanceJoint_SetMaxMotorForce;
     }
-    /// Compute desired distance from two world points.
-    pub fn length_from_world_points<VA: Into<Position>, VB: Into<Position>>(
-        mut self,
-        a: VA,
-        b: VB,
-    ) -> Result<Self> {
-        self.def = self.def.length_from_world_points(a, b)?;
-        Ok(self)
-    }
-    /// Enable limits with minimum/maximum length (meters).
-    pub fn limit(mut self, min_len: f32, max_len: f32) -> Self {
-        self.def = self
-            .def
-            .enable_limit(true)
-            .min_length(min_len)
-            .max_length(max_len);
-        self
-    }
-    /// Enable motor with maximum force (N) and speed (m/s).
-    pub fn motor(mut self, max_force: f32, speed: f32) -> Self {
-        self.def = self
-            .def
-            .enable_motor(true)
-            .max_motor_force(max_force)
-            .motor_speed(speed);
-        self
-    }
-    /// Enable spring with stiffness (Hz) and damping ratio.
-    pub fn spring(mut self, hertz: f32, damping_ratio: f32) -> Self {
-        self.def = self
-            .def
-            .enable_spring(true)
-            .hertz(hertz)
-            .damping_ratio(damping_ratio);
-        self
-    }
-    /// Allow bodies to collide while connected.
-    pub fn collide_connected(mut self, flag: bool) -> Self {
-        let base = *self.def.base();
-        *self.def.base_mut() = base.with_collide_connected(flag);
-        self
+}
+
+impl DistanceJointRef<'_> {
+    /// Return the lower and upper spring force in newtons.
+    #[must_use]
+    pub fn spring_force_range(&self) -> (f32, f32) {
+        let mut lower = 0.0;
+        let mut upper = 0.0;
+        unsafe { ffi::b2DistanceJoint_GetSpringForceRange(self.0.raw(), &mut lower, &mut upper) };
+        (lower, upper)
     }
 
-    fn configure_local_frames(&mut self) -> Result<()> {
-        crate::core::callback_state::check_not_in_callback()?;
-        super::creation::check_joint_target_identity(self.world, self.def.base())?;
-        self.def.validate()?;
-        if let Some(anchor) = self.anchor_a_world {
-            super::validation::check_joint_position(
-                anchor,
-                "DistanceJointBuilder::build",
-                "anchor_a_world",
-            )?;
+    #[must_use]
+    pub fn limits(&self) -> (f32, f32) {
+        (self.lower_limit(), self.upper_limit())
+    }
+}
+
+impl DistanceJointMut<'_> {
+    forward_joint_getters! {
+        spring_force_range() -> (f32, f32);
+        limits() -> (f32, f32);
+    }
+
+    /// Set the spring force range in newtons. Both values must be finite and in order.
+    pub fn set_spring_force_range(&mut self, lower: f32, upper: f32) {
+        if lower <= upper && lower.is_finite() && upper.is_finite() {
+            unsafe { ffi::b2DistanceJoint_SetSpringForceRange(self.0.raw_mut(), lower, upper) };
         }
-        if let Some(anchor) = self.anchor_b_world {
-            super::validation::check_joint_position(
-                anchor,
-                "DistanceJointBuilder::build",
-                "anchor_b_world",
-            )?;
+    }
+
+    /// Set the length limits in metres. Box2D clamps and orders the values.
+    pub fn set_limits(&mut self, lower: f32, upper: f32) {
+        if let Some((lower, upper)) = ordered_limits(lower, upper) {
+            unsafe { ffi::b2DistanceJoint_SetLimits(self.0.raw_mut(), lower, upper) };
         }
-        super::creation::check_joint_target_native(self.world, self.def.base())?;
-
-        let body_a = self.def.base().body_a_id();
-        let body_b = self.def.base().body_b_id();
-
-        let ta = super::read_native_body_world_transform(
-            "DistanceJointBuilder::build",
-            "body_a_transform",
-            body_a,
-        )?;
-        let tb = super::read_native_body_world_transform(
-            "DistanceJointBuilder::build",
-            "body_b_transform",
-            body_b,
-        )?;
-        let aw = self.anchor_a_world.unwrap_or_else(|| ta.position());
-        let bw = self.anchor_b_world.unwrap_or_else(|| tb.position());
-        let la = super::base_def::checked_world_to_local_point(
-            "DistanceJointBuilder::build",
-            "anchor_a_world",
-            ta,
-            aw,
-        )?;
-        let lb = super::base_def::checked_world_to_local_point(
-            "DistanceJointBuilder::build",
-            "anchor_b_world",
-            tb,
-            bw,
-        )?;
-        self.def.base_mut().set_local_frames(
-            crate::Transform::from_pos_angle(la, 0.0)?,
-            crate::Transform::from_pos_angle(lb, 0.0)?,
-        );
-        Ok(())
-    }
-
-    /// Enable limits and motor together.
-    ///
-    /// - min_len/max_len: meters
-    /// - max_force: Newtons
-    /// - speed: meters/second
-    pub fn with_limit_and_motor(
-        mut self,
-        min_len: f32,
-        max_len: f32,
-        max_force: f32,
-        speed: f32,
-    ) -> Self {
-        self = self.limit(min_len, max_len);
-        self = self.motor(max_force, speed);
-        self
-    }
-    /// Enable limits and spring together.
-    ///
-    /// - min_len/max_len: meters
-    /// - hertz: stiffness (Hz), typical 4–20
-    /// - damping_ratio: \[0, 1], typical 0.1–0.7
-    pub fn with_limit_and_spring(
-        mut self,
-        min_len: f32,
-        max_len: f32,
-        hertz: f32,
-        damping_ratio: f32,
-    ) -> Self {
-        self = self.limit(min_len, max_len);
-        self = self.spring(hertz, damping_ratio);
-        self
-    }
-    /// Enable motor and spring together.
-    ///
-    /// - max_force: Newtons
-    /// - speed: meters/second
-    /// - hertz: stiffness (Hz), typical 4–20
-    /// - damping_ratio: \[0, 1], typical 0.1–0.7
-    pub fn with_motor_and_spring(
-        mut self,
-        max_force: f32,
-        speed: f32,
-        hertz: f32,
-        damping_ratio: f32,
-    ) -> Self {
-        self = self.motor(max_force, speed);
-        self = self.spring(hertz, damping_ratio);
-        self
-    }
-    /// Enable limit, motor, and spring together.
-    ///
-    /// - min_len/max_len: meters
-    /// - max_force: Newtons
-    /// - speed: meters/second
-    /// - hertz: stiffness (Hz), typical 4–20
-    /// - damping_ratio: \[0, 1], typical 0.1–0.7
-    pub fn with_limit_motor_spring(
-        mut self,
-        min_len: f32,
-        max_len: f32,
-        max_force: f32,
-        speed: f32,
-        hertz: f32,
-        damping_ratio: f32,
-    ) -> Self {
-        self = self.limit(min_len, max_len);
-        self = self.motor(max_force, speed);
-        self = self.spring(hertz, damping_ratio);
-        self
-    }
-
-    pub fn build(mut self) -> Result<JointId> {
-        self.configure_local_frames()?;
-        self.world.create_distance_joint(&self.def)
     }
 }

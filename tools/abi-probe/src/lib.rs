@@ -18,49 +18,45 @@ unsafe extern "C" {
     fn boxdd_abi_probe_get_version() -> ffi::b2Version;
     fn boxdd_abi_probe_precision_matches() -> bool;
     fn boxdd_abi_probe_mixed_precision_matches() -> bool;
-    fn boxdd_abi_probe_tree_node_size() -> usize;
-    fn boxdd_abi_probe_tree_node_alignment() -> usize;
-    fn boxdd_abi_probe_tree_node_aabb_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_category_bits_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_children_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_user_data_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_parent_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_next_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_height_offset() -> usize;
-    fn boxdd_abi_probe_tree_node_flags_offset() -> usize;
-    fn boxdd_abi_probe_invoke_alloc(callback: ffi::b2AllocFcn) -> bool;
-    fn boxdd_abi_probe_invoke_assert(callback: ffi::b2AssertFcn) -> i32;
+    fn boxdd_abi_probe_invoke_alloc(callback: ffi::b2AllocCallbackFcn) -> bool;
+    fn boxdd_abi_probe_invoke_assert(callback: ffi::b2AssertCallbackFcn) -> i32;
     fn boxdd_abi_probe_invoke_cast_result(
-        callback: ffi::b2CastResultFcn,
+        callback: ffi::b2CastResultCallbackFcn,
         context: *mut c_void,
     ) -> f32;
     fn boxdd_abi_probe_invoke_custom_filter(
-        callback: ffi::b2CustomFilterFcn,
+        callback: ffi::b2CustomFilterCallbackFcn,
         context: *mut c_void,
     ) -> bool;
     fn boxdd_abi_probe_invoke_enqueue_task(
-        callback: ffi::b2EnqueueTaskCallback,
+        callback: ffi::b2EnqueueTaskCallbackFcn,
         context: *mut c_void,
     ) -> u32;
     fn boxdd_abi_probe_invoke_finish_task(
-        callback: ffi::b2FinishTaskCallback,
+        callback: ffi::b2FinishTaskCallbackFcn,
         context: *mut c_void,
     ) -> bool;
-    fn boxdd_abi_probe_invoke_free(callback: ffi::b2FreeFcn) -> bool;
-    fn boxdd_abi_probe_invoke_friction(callback: ffi::b2FrictionCallback) -> f32;
-    fn boxdd_abi_probe_invoke_log(callback: ffi::b2LogFcn) -> bool;
+    fn boxdd_abi_probe_invoke_free(callback: ffi::b2FreeCallbackFcn) -> bool;
+    fn boxdd_abi_probe_invoke_friction(callback: ffi::b2FrictionCallbackFcn) -> f32;
+    fn boxdd_abi_probe_invoke_log(callback: ffi::b2LogCallbackFcn) -> bool;
     fn boxdd_abi_probe_invoke_overlap_result(
-        callback: ffi::b2OverlapResultFcn,
+        callback: ffi::b2OverlapResultCallbackFcn,
         context: *mut c_void,
     ) -> bool;
     fn boxdd_abi_probe_invoke_plane_result(
-        callback: ffi::b2PlaneResultFcn,
+        callback: ffi::b2PlaneResultCallbackFcn,
         context: *mut c_void,
     ) -> bool;
-    fn boxdd_abi_probe_invoke_pre_solve(callback: ffi::b2PreSolveFcn, context: *mut c_void)
-    -> bool;
-    fn boxdd_abi_probe_invoke_restitution(callback: ffi::b2RestitutionCallback) -> f32;
-    fn boxdd_abi_probe_invoke_task(callback: ffi::b2TaskCallback, context: *mut c_void) -> bool;
+    fn boxdd_abi_probe_invoke_pre_continuous(
+        callback: ffi::b2PreContinuousCallbackFcn,
+        context: *mut c_void,
+    ) -> bool;
+    fn boxdd_abi_probe_invoke_pre_solve(
+        callback: ffi::b2PreSolveCallbackFcn,
+        context: *mut c_void,
+    ) -> bool;
+    fn boxdd_abi_probe_invoke_restitution(callback: ffi::b2RestitutionCallbackFcn) -> f32;
+    fn boxdd_abi_probe_invoke_task(callback: ffi::b2TaskCallbackFcn, context: *mut c_void) -> bool;
     fn boxdd_abi_probe_invoke_tree_box_cast(
         callback: ffi::b2TreeBoxCastCallbackFcn,
         context: *mut c_void,
@@ -77,20 +73,21 @@ unsafe extern "C" {
 
 pub const fn callback_names() -> &'static [&'static str] {
     &[
-        "b2AllocFcn",
-        "b2AssertFcn",
-        "b2CastResultFcn",
-        "b2CustomFilterFcn",
-        "b2EnqueueTaskCallback",
-        "b2FinishTaskCallback",
-        "b2FreeFcn",
-        "b2FrictionCallback",
-        "b2LogFcn",
-        "b2OverlapResultFcn",
-        "b2PlaneResultFcn",
-        "b2PreSolveFcn",
-        "b2RestitutionCallback",
-        "b2TaskCallback",
+        "b2AllocCallbackFcn",
+        "b2AssertCallbackFcn",
+        "b2CastResultCallbackFcn",
+        "b2CustomFilterCallbackFcn",
+        "b2EnqueueTaskCallbackFcn",
+        "b2FinishTaskCallbackFcn",
+        "b2FreeCallbackFcn",
+        "b2FrictionCallbackFcn",
+        "b2LogCallbackFcn",
+        "b2OverlapResultCallbackFcn",
+        "b2PlaneResultCallbackFcn",
+        "b2PreContinuousCallbackFcn",
+        "b2PreSolveCallbackFcn",
+        "b2RestitutionCallbackFcn",
+        "b2TaskCallbackFcn",
         "b2TreeBoxCastCallbackFcn",
         "b2TreeQueryCallbackFcn",
         "b2TreeRayCastCallbackFcn",
@@ -113,7 +110,6 @@ fn version_tuple(version: ffi::b2Version) -> (i32, i32, i32) {
     (version.major, version.minor, version.revision)
 }
 
-/// Result of invoking one Rust callback through its generated, strongly typed C trampoline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallbackProbeResult {
     pub name: &'static str,
@@ -123,7 +119,6 @@ pub struct CallbackProbeResult {
     pub return_matched: bool,
 }
 
-/// Invoke every public Box2D callback typedef exactly once through C.
 pub fn callback_probe_results() -> Vec<CallbackProbeResult> {
     let _guard = CALLBACK_PROBE_LOCK
         .lock()
@@ -140,6 +135,7 @@ pub fn callback_probe_results() -> Vec<CallbackProbeResult> {
         probe_log_callback(),
         probe_overlap_result_callback(),
         probe_plane_result_callback(),
+        probe_pre_continuous_callback(),
         probe_pre_solve_callback(),
         probe_restitution_callback(),
         probe_task_callback(),
@@ -155,36 +151,6 @@ pub fn precision_matches() -> bool {
 
 pub fn mixed_precision_matches() -> bool {
     unsafe { boxdd_abi_probe_mixed_precision_matches() }
-}
-
-pub fn tree_node_anonymous_union_layout_matches() -> bool {
-    let c_layout = unsafe {
-        [
-            boxdd_abi_probe_tree_node_size(),
-            boxdd_abi_probe_tree_node_alignment(),
-            boxdd_abi_probe_tree_node_aabb_offset(),
-            boxdd_abi_probe_tree_node_category_bits_offset(),
-            boxdd_abi_probe_tree_node_children_offset(),
-            boxdd_abi_probe_tree_node_user_data_offset(),
-            boxdd_abi_probe_tree_node_parent_offset(),
-            boxdd_abi_probe_tree_node_next_offset(),
-            boxdd_abi_probe_tree_node_height_offset(),
-            boxdd_abi_probe_tree_node_flags_offset(),
-        ]
-    };
-    let rust_layout = [
-        std::mem::size_of::<ffi::b2TreeNode>(),
-        std::mem::align_of::<ffi::b2TreeNode>(),
-        std::mem::offset_of!(ffi::b2TreeNode, aabb),
-        std::mem::offset_of!(ffi::b2TreeNode, categoryBits),
-        std::mem::offset_of!(ffi::b2TreeNode, __bindgen_anon_1),
-        std::mem::offset_of!(ffi::b2TreeNode, __bindgen_anon_1),
-        std::mem::offset_of!(ffi::b2TreeNode, __bindgen_anon_2),
-        std::mem::offset_of!(ffi::b2TreeNode, __bindgen_anon_2),
-        std::mem::offset_of!(ffi::b2TreeNode, height),
-        std::mem::offset_of!(ffi::b2TreeNode, flags),
-    ];
-    c_layout == rust_layout
 }
 
 #[derive(Default)]
@@ -286,7 +252,7 @@ unsafe extern "C" fn alloc_callback(size: usize, alignment: i32) -> *mut c_void 
 fn probe_alloc_callback() -> CallbackProbeResult {
     ALLOC_OBSERVATION.reset();
     let return_matched = unsafe { boxdd_abi_probe_invoke_alloc(Some(alloc_callback)) };
-    ALLOC_OBSERVATION.result("b2AllocFcn", return_matched)
+    ALLOC_OBSERVATION.result("b2AllocCallbackFcn", return_matched)
 }
 
 unsafe extern "C" fn free_callback(memory: *mut c_void, size: usize) {
@@ -296,7 +262,7 @@ unsafe extern "C" fn free_callback(memory: *mut c_void, size: usize) {
 fn probe_free_callback() -> CallbackProbeResult {
     FREE_OBSERVATION.reset();
     let return_matched = unsafe { boxdd_abi_probe_invoke_free(Some(free_callback)) };
-    FREE_OBSERVATION.result("b2FreeFcn", return_matched)
+    FREE_OBSERVATION.result("b2FreeCallbackFcn", return_matched)
 }
 
 unsafe extern "C" fn assert_callback(
@@ -315,7 +281,7 @@ unsafe extern "C" fn assert_callback(
 fn probe_assert_callback() -> CallbackProbeResult {
     ASSERT_OBSERVATION.reset();
     let result = unsafe { boxdd_abi_probe_invoke_assert(Some(assert_callback)) };
-    ASSERT_OBSERVATION.result("b2AssertFcn", result == 0x1234)
+    ASSERT_OBSERVATION.result("b2AssertCallbackFcn", result == 0x1234)
 }
 
 unsafe extern "C" fn log_callback(message: *const c_char) {
@@ -325,7 +291,7 @@ unsafe extern "C" fn log_callback(message: *const c_char) {
 fn probe_log_callback() -> CallbackProbeResult {
     LOG_OBSERVATION.reset();
     let return_matched = unsafe { boxdd_abi_probe_invoke_log(Some(log_callback)) };
-    LOG_OBSERVATION.result("b2LogFcn", return_matched)
+    LOG_OBSERVATION.result("b2LogCallbackFcn", return_matched)
 }
 
 unsafe extern "C" fn friction_callback(
@@ -342,7 +308,7 @@ unsafe extern "C" fn friction_callback(
 fn probe_friction_callback() -> CallbackProbeResult {
     FRICTION_OBSERVATION.reset();
     let result = unsafe { boxdd_abi_probe_invoke_friction(Some(friction_callback)) };
-    FRICTION_OBSERVATION.result("b2FrictionCallback", result == 0.625)
+    FRICTION_OBSERVATION.result("b2FrictionCallbackFcn", result == 0.625)
 }
 
 unsafe extern "C" fn restitution_callback(
@@ -360,7 +326,7 @@ unsafe extern "C" fn restitution_callback(
 fn probe_restitution_callback() -> CallbackProbeResult {
     RESTITUTION_OBSERVATION.reset();
     let result = unsafe { boxdd_abi_probe_invoke_restitution(Some(restitution_callback)) };
-    RESTITUTION_OBSERVATION.result("b2RestitutionCallback", result == 0.375)
+    RESTITUTION_OBSERVATION.result("b2RestitutionCallbackFcn", result == 0.375)
 }
 
 unsafe extern "C" fn task_callback(context: *mut c_void) {
@@ -371,11 +337,11 @@ fn probe_task_callback() -> CallbackProbeResult {
     let mut observation = ContextObservation::default();
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
     let return_matched = unsafe { boxdd_abi_probe_invoke_task(Some(task_callback), context) };
-    observation.result("b2TaskCallback", 0, return_matched)
+    observation.result("b2TaskCallbackFcn", 0, return_matched)
 }
 
 unsafe extern "C" fn enqueue_task_callback(
-    task: ffi::b2TaskCallback,
+    task: ffi::b2TaskCallbackFcn,
     task_context: *mut c_void,
     user_context: *mut c_void,
 ) -> *mut c_void {
@@ -395,7 +361,7 @@ fn probe_enqueue_task_callback() -> CallbackProbeResult {
     let status =
         unsafe { boxdd_abi_probe_invoke_enqueue_task(Some(enqueue_task_callback), context) };
     observation.result(
-        "b2EnqueueTaskCallback",
+        "b2EnqueueTaskCallbackFcn",
         u32::from(status & 1 != 0),
         status & 2 != 0,
     )
@@ -413,7 +379,7 @@ fn probe_finish_task_callback() -> CallbackProbeResult {
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
     let return_matched =
         unsafe { boxdd_abi_probe_invoke_finish_task(Some(finish_task_callback), context) };
-    observation.result("b2FinishTaskCallback", 0, return_matched)
+    observation.result("b2FinishTaskCallbackFcn", 0, return_matched)
 }
 
 unsafe extern "C" fn tree_query_callback(
@@ -505,10 +471,35 @@ fn probe_custom_filter_callback() -> CallbackProbeResult {
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
     let result =
         unsafe { boxdd_abi_probe_invoke_custom_filter(Some(custom_filter_callback), context) };
-    observation.result("b2CustomFilterFcn", 0, result)
+    observation.result("b2CustomFilterCallbackFcn", 0, result)
 }
 
 unsafe extern "C" fn pre_solve_callback(
+    shape_a: ffi::b2ShapeId,
+    shape_b: ffi::b2ShapeId,
+    manifold: *mut ffi::b2Manifold,
+    context: *mut c_void,
+) {
+    let matched = unsafe { manifold.as_mut() }.is_some_and(|manifold| {
+        let ok = shape_id_matches(shape_a, 53, 59, 61)
+            && shape_id_matches(shape_b, 67, 71, 73)
+            && manifold.normal.x == 0.0
+            && manifold.normal.y == 1.0
+            && manifold.pointCount == 1;
+        manifold.pointCount = 0;
+        ok
+    });
+    record_context(context, matched);
+}
+
+fn probe_pre_solve_callback() -> CallbackProbeResult {
+    let mut observation = ContextObservation::default();
+    let context = ptr::from_mut(&mut observation).cast::<c_void>();
+    let result = unsafe { boxdd_abi_probe_invoke_pre_solve(Some(pre_solve_callback), context) };
+    observation.result("b2PreSolveCallbackFcn", 0, result)
+}
+
+unsafe extern "C" fn pre_continuous_callback(
     shape_a: ffi::b2ShapeId,
     shape_b: ffi::b2ShapeId,
     point: ffi::b2Pos,
@@ -527,11 +518,12 @@ unsafe extern "C" fn pre_solve_callback(
     true
 }
 
-fn probe_pre_solve_callback() -> CallbackProbeResult {
+fn probe_pre_continuous_callback() -> CallbackProbeResult {
     let mut observation = ContextObservation::default();
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
-    let result = unsafe { boxdd_abi_probe_invoke_pre_solve(Some(pre_solve_callback), context) };
-    observation.result("b2PreSolveFcn", 0, result)
+    let result =
+        unsafe { boxdd_abi_probe_invoke_pre_continuous(Some(pre_continuous_callback), context) };
+    observation.result("b2PreContinuousCallbackFcn", 0, result)
 }
 
 unsafe extern "C" fn overlap_result_callback(shape: ffi::b2ShapeId, context: *mut c_void) -> bool {
@@ -544,7 +536,7 @@ fn probe_overlap_result_callback() -> CallbackProbeResult {
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
     let result =
         unsafe { boxdd_abi_probe_invoke_overlap_result(Some(overlap_result_callback), context) };
-    observation.result("b2OverlapResultFcn", 0, result)
+    observation.result("b2OverlapResultCallbackFcn", 0, result)
 }
 
 unsafe extern "C" fn cast_result_callback(
@@ -570,7 +562,7 @@ fn probe_cast_result_callback() -> CallbackProbeResult {
     let mut observation = ContextObservation::default();
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
     let result = unsafe { boxdd_abi_probe_invoke_cast_result(Some(cast_result_callback), context) };
-    observation.result("b2CastResultFcn", 0, result == 0.625)
+    observation.result("b2CastResultCallbackFcn", 0, result == 0.625)
 }
 
 unsafe extern "C" fn plane_result_callback(
@@ -598,5 +590,5 @@ fn probe_plane_result_callback() -> CallbackProbeResult {
     let context = ptr::from_mut(&mut observation).cast::<c_void>();
     let result =
         unsafe { boxdd_abi_probe_invoke_plane_result(Some(plane_result_callback), context) };
-    observation.result("b2PlaneResultFcn", 0, result)
+    observation.result("b2PlaneResultCallbackFcn", 0, result)
 }

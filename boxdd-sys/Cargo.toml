@@ -3,7 +3,7 @@ name = "boxdd-sys"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Low-level FFI bindings for Box2D built from upstream via submodule"
+description = "Low-level FFI bindings for Box2D v3 built from vendored upstream C sources"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -14,28 +14,19 @@ documentation = "https://docs.rs/boxdd-sys"
 keywords = ["box2d", "physics", "ffi", "bindings", "game"]
 categories = ["external-ffi-bindings", "game-engines"]
 
-# Keep the crate slim on crates.io
 include = [
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "Cargo.toml",
     "README.md",
     "build.rs",
-    "effective-source.toml",
-    "upstream.toml",
-    "patches/**",
-    "abi/**",
-    "native/**",
-    "security/sigstore/trusted_root.json",
     "src/**",
-    # Only headers from upstream include/
+    "wasm-shim/**",
+    "third-party/box2d/LICENSE",
     "third-party/box2d/include/**/*.h",
-    # C sources and local headers from upstream src/
     "third-party/box2d/src/**/*.c",
     "third-party/box2d/src/**/*.h",
     "third-party/box2d/src/**/*.inl",
-    # Upstream license file (Box2D is MIT-licensed)
-    "third-party/box2d/LICENSE",
 ]
 
 [package.metadata.docs.rs]
@@ -45,33 +36,16 @@ features = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["build-from-source"]
-# Build the pinned vendored Box2D C sources with cc.
-build-from-source = []
-# Enable bindgen-based regeneration of bindings (requires libclang).
+default = []
+# Regenerate Rust bindings from the vendored C headers using libclang.
 bindgen = ["dep:bindgen"]
-# Build Box2D with double-precision world coordinates.
+# Build Box2D with double-precision world coordinates (BOX2D_DOUBLE_PRECISION).
 double-precision = []
-## Optional performance/debug features (match upstream options)
-# Enable AVX2 SIMD optimizations (x86_64 only); ignored if `disable-simd` is also set.
-simd-avx2 = []
-# Disable all SIMD; takes precedence over `simd-avx2`.
+# Build the scalar fallback instead of AVX2/SSE2/NEON (BOX2D_DISABLE_SIMD).
 disable-simd = []
-# Enable heavy internal validation (assertions and checks)
+# Enable heavy internal Box2D validation assertions in debug builds (BOX2D_VALIDATE).
 validate = []
 
 [build-dependencies]
 cc = { workspace = true }
 bindgen = { workspace = true, optional = true }
-toml = { workspace = true }
-sha2 = { workspace = true }
-diffy = { workspace = true }
-object = { workspace = true }
-tempfile = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }
-toml = { workspace = true }
-sha2 = { workspace = true }
-diffy = { workspace = true }
-object = { workspace = true, features = ["write"] }

@@ -1,60 +1,221 @@
-//! Tuning Notes and Upstream Constants
-//!
-//! This module documents upstream Box2D tuning concepts (from constants.h)
-//! and how they map to the safe `boxdd` API. Many of these are engine
-//! internals and not exposed as stable constants here, but the related
-//! behavior can be controlled through safe setters.
-//!
-//! Key concepts (upstream names in parentheses):
-//!
-//! - Linear slop (`B2_LINEAR_SLOP`): small collision/constraint tolerance.
-//!   Not directly exposed; part of solver internals. Affects contact stability.
-//! - Speculative distance (`B2_SPECULATIVE_DISTANCE`): reduces jitter with
-//!   limited speculative collision. This is an upstream internal-testing hook
-//!   and is intentionally not exposed by the safe API.
-//! - AABB margin (`B2_AABB_MARGIN`): fattening of dynamic-tree proxies to avoid
-//!   frequent broadphase updates. Not directly exposed.
-//! - Max rotation per step (`B2_MAX_ROTATION`): large cap to prevent numerical
-//!   issues; increasing too much can break continuous collision.
-//! - Time to sleep (`B2_TIME_TO_SLEEP`): inactivity time before sleeping.
-//!   Use `World::enable_sleeping`/`World::is_sleeping_enabled` to toggle sleeping.
-//! - Graph color count (`B2_GRAPH_COLOR_COUNT`): internal constraint-coloring
-//!   size. Not exposed.
-//! - Max workers (`B2_MAX_WORKERS`): internal upper bound; configure desired
-//!   worker count via `foundation.world_builder().worker_count(WorkerCount::new(n)?)`, where
-//!   `foundation` is the initialized [`crate::Foundation`]. Values above one use
-//!   Box2D's built-in scheduler unless raw task callbacks replace it.
-//!
-//! Safe API controls related to tuning:
-//!
-//! - Restitution and hit thresholds
-//!   - `WorldBuilder::restitution_threshold`, `World::set_restitution_threshold`,
-//!     `World::restitution_threshold`
-//!   - `WorldBuilder::hit_event_threshold`, `World::set_hit_event_threshold`,
-//!     `World::hit_event_threshold`
-//! - Contact solver tuning
-//!   - `WorldBuilder::contact_hertz`, `WorldBuilder::contact_damping_ratio`,
-//!     `WorldBuilder::contact_speed`
-//!   - `World::set_contact_tuning(hertz, damping_ratio, push_speed)`
-//! - Warm starting
-//!   - `World::enable_warm_starting`, `World::is_warm_starting_enabled`
-//! - Sleeping and continuous collision detection
-//!   - `WorldBuilder::enable_sleep`, `World::enable_sleeping`, `World::is_sleeping_enabled`
-//!   - `WorldBuilder::enable_continuous`, `World::enable_continuous`, `World::is_continuous_enabled`
-//! - Maximum linear speed
-//!   - `WorldBuilder::maximum_linear_speed`, `World::set_maximum_linear_speed`,
-//!     `World::maximum_linear_speed`
-//! - Worker threads
-//!   - `WorldBuilder::worker_count`
-//!   - Values above one enable Box2D's built-in scheduler. Advanced users may replace it with raw
-//!     task callbacks; `World` itself stays pinned to its owning thread/task in either mode.
-//!
-//! Notes
-//! - Upstream constants in `src/constants.h` are implementation details and may
-//!   change across Box2D versions. The safe API focuses on stable, high-level
-//!   controls. If you need additional tuning hooks, open an issue and we can
-//!   consider exposing them in a versioned, documented way.
-//! - `b2World_DumpMemoryStats` is intentionally omitted because it writes a
-//!   process-relative fixed filename, and `b2World_RebuildStaticTree` plus
-//!   `b2World_EnableSpeculative` are upstream internal-testing hooks. They
-//!   remain available only through the explicit raw FFI contract.
+//! Surface materials, mass properties, and spring/constraint tuning values.
+
+use boxdd_sys::ffi;
+
+use crate::math::{Vec2, is_non_negative};
+
+const MAX_HERTZ: f32 = 1.0e6;
+const MAX_DAMPING_RATIO: f32 = 1.0e6;
+
+pub(crate) fn is_valid_hertz(value: f32) -> bool {
+    (0.0..=MAX_HERTZ).contains(&value)
+}
+
+pub(crate) fn is_valid_damping_ratio(value: f32) -> bool {
+    (0.0..=MAX_DAMPING_RATIO).contains(&value)
+}
+
+/// Largest duration that leaves headroom for the squared spring coefficients in `f32`.
+pub(crate) fn max_soft_step_duration() -> f32 {
+    f32::MAX.sqrt() / (4.0 * core::f32::consts::TAU * MAX_HERTZ)
+}
+
+/// Stiffness, damping, and maximum push speed for overlap resolution.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ContactTuning {
+    /// Contact stiffness in Hertz, from zero through `1.0e6`.
+    pub hertz: f32,
+    /// Dimensionless contact damping ratio, from zero through `1.0e6`.
+    pub damping_ratio: f32,
+    /// Maximum overlap resolution speed in world units per second.
+    pub push_speed: f32,
+}
+
+impl ContactTuning {
+    pub(crate) fn is_valid(self) -> bool {
+        is_valid_hertz(self.hertz)
+            && is_valid_damping_ratio(self.damping_ratio)
+            && is_non_negative(self.push_speed)
+    }
+}
+
+/// Surface material properties attached to a shape or chain segment.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SurfaceMaterial {
+    /// Coulomb (dry) friction coefficient, usually in `[0, 1]`.
+    pub friction: f32,
+    /// Restitution (bounciness), usually in `[0, 1]`.
+    pub restitution: f32,
+    /// Rolling resistance, usually in `[0, 1]`.
+    pub rolling_resistance: f32,
+    /// Tangent speed for conveyor belt effects (m/s).
+    pub tangent_speed: f32,
+    /// Application-defined material identifier passed to friction/restitution mixing callbacks.
+    pub user_material_id: u64,
+    /// Optional RGB hex color for debug draw (`0` = automatic color).
+    pub custom_color: u32,
+}
+
+impl Default for SurfaceMaterial {
+    #[inline]
+    fn default() -> Self {
+        Self::from(unsafe { ffi::b2DefaultSurfaceMaterial() })
+    }
+}
+
+impl SurfaceMaterial {
+    #[inline]
+    #[must_use]
+    pub const fn friction(mut self, friction: f32) -> Self {
+        self.friction = friction;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn restitution(mut self, restitution: f32) -> Self {
+        self.restitution = restitution;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn rolling_resistance(mut self, rolling_resistance: f32) -> Self {
+        self.rolling_resistance = rolling_resistance;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn tangent_speed(mut self, tangent_speed: f32) -> Self {
+        self.tangent_speed = tangent_speed;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn user_material_id(mut self, id: u64) -> Self {
+        self.user_material_id = id;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn custom_color(mut self, rgb_hex: u32) -> Self {
+        self.custom_color = rgb_hex;
+        self
+    }
+}
+
+impl From<ffi::b2SurfaceMaterial> for SurfaceMaterial {
+    #[inline]
+    fn from(raw: ffi::b2SurfaceMaterial) -> Self {
+        Self {
+            friction: raw.friction,
+            restitution: raw.restitution,
+            rolling_resistance: raw.rollingResistance,
+            tangent_speed: raw.tangentSpeed,
+            user_material_id: raw.userMaterialId,
+            custom_color: raw.customColor,
+        }
+    }
+}
+
+impl From<SurfaceMaterial> for ffi::b2SurfaceMaterial {
+    #[inline]
+    fn from(mat: SurfaceMaterial) -> Self {
+        Self {
+            friction: mat.friction,
+            restitution: mat.restitution,
+            rollingResistance: mat.rolling_resistance,
+            tangentSpeed: mat.tangent_speed,
+            userMaterialId: mat.user_material_id,
+            customColor: mat.custom_color,
+        }
+    }
+}
+
+/// Mass and rotational inertia data computed for a shape or rigid body.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MassData {
+    /// Mass in kilograms.
+    pub mass: f32,
+    /// Center of mass in local coordinates.
+    pub center: Vec2,
+    /// Rotational inertia about the local origin (`kg * m^2`).
+    pub rotational_inertia: f32,
+}
+
+impl MassData {
+    #[inline]
+    #[must_use]
+    pub fn new(mass: f32, center: impl Into<Vec2>, rotational_inertia: f32) -> Self {
+        Self {
+            mass,
+            center: center.into(),
+            rotational_inertia,
+        }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        is_non_negative(self.mass)
+            && self.center.is_finite()
+            && is_non_negative(self.rotational_inertia)
+    }
+}
+
+impl From<ffi::b2MassData> for MassData {
+    #[inline]
+    fn from(raw: ffi::b2MassData) -> Self {
+        Self {
+            mass: raw.mass,
+            center: Vec2::from(raw.center),
+            rotational_inertia: raw.rotationalInertia,
+        }
+    }
+}
+
+impl From<MassData> for ffi::b2MassData {
+    #[inline]
+    fn from(data: MassData) -> Self {
+        Self {
+            mass: data.mass,
+            center: data.center.into(),
+            rotationalInertia: data.rotational_inertia,
+        }
+    }
+}
+
+/// Soft constraint tuning parameters (frequency in Hertz + damping ratio).
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ConstraintTuning {
+    /// Constraint stiffness in cycles per second (Hz). `0.0` disables softness / spring.
+    pub hertz: f32,
+    /// Dimensionless damping ratio (`1.0` = critically damped).
+    pub damping_ratio: f32,
+}
+
+impl ConstraintTuning {
+    #[inline]
+    #[must_use]
+    pub const fn new(hertz: f32, damping_ratio: f32) -> Self {
+        Self {
+            hertz,
+            damping_ratio,
+        }
+    }
+}
+
+impl Default for ConstraintTuning {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            hertz: 0.0,
+            damping_ratio: 0.0,
+        }
+    }
+}

@@ -1,743 +1,601 @@
-use crate::body::Body;
-use crate::error::{Error, Result};
-use crate::shapes::SurfaceMaterial;
-use crate::types::{ChainId, ShapeId, Vec2};
-use crate::world::{ChainCall, ChainProof};
+use core::fmt;
+use std::borrow::Borrow;
+use std::slice;
+
 use boxdd_sys::ffi;
 
-/// How a `ChainDef` provides surface materials to Box2D.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum ChainDefMaterialLayout<'a> {
-    /// Use Box2D's default chain material.
-    Default(SurfaceMaterial),
-    /// Use one material for the entire chain.
-    Single(SurfaceMaterial),
-    /// Use one material entry for every stored chain point.
-    Multiple(&'a [SurfaceMaterial]),
-}
+use super::Polygon;
+use super::runtime::{points_separated, valid_material, valid_world_bounds};
+use crate::body::BodyMut;
+use crate::core::ffi_vec::collect_ffi_vec;
+use crate::core::global::{ensure_runtime_initialized, linear_slop};
+use crate::core::user_data::UserDataKind;
+use crate::error::{Error, Result};
+use crate::filter::Filter;
+use crate::id::{BodyId, ChainId, ShapeId};
+use crate::math::{Vec2, is_non_negative};
+use crate::tuning::SurfaceMaterial;
+use crate::world::World;
 
-impl<'a> ChainDefMaterialLayout<'a> {
-    /// Number of material entries visible to Box2D.
-    pub const fn count(&self) -> usize {
-        match self {
-            Self::Default(_) | Self::Single(_) => 1,
-            Self::Multiple(materials) => materials.len(),
-        }
-    }
-}
-
-/// A scoped chain handle tied to a mutable borrow of the world.
-pub struct Chain<'w> {
-    proof: ChainProof<'w>,
-}
-
-#[inline]
-fn raw_chain_id(id: ChainId) -> ffi::b2ChainId {
-    id.into_raw()
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum ChainMaterialAccess {
-    Single,
-    PerSegment,
-    PerPoint,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct ChainRuntimeSurfaceMaterialLayout {
-    segment_count: i32,
-    access: ChainMaterialAccess,
-}
-
-impl ChainRuntimeSurfaceMaterialLayout {
-    #[inline]
-    const fn visible_count(self) -> i32 {
-        match self.access {
-            ChainMaterialAccess::Single => 1,
-            ChainMaterialAccess::PerSegment | ChainMaterialAccess::PerPoint => self.segment_count,
-        }
-    }
-}
-
-#[inline]
-fn check_native_chain_segment_count(operation: &'static str, count: i32) -> Result<i32> {
-    if count > 0 {
-        Ok(count)
-    } else {
-        Err(Error::InvalidNativeOutput {
-            operation,
-            output: "segment_count",
-            constraint: "a positive native int",
-        })
-    }
-}
-
-#[inline]
-fn check_native_chain_material_layout(
-    operation: &'static str,
-    raw_material_count: i32,
-    segment_count: i32,
-) -> Result<ChainRuntimeSurfaceMaterialLayout> {
-    let segment_count = check_native_chain_segment_count(operation, segment_count)?;
-    let access = if raw_material_count == 1 {
-        ChainMaterialAccess::Single
-    } else if raw_material_count == segment_count {
-        ChainMaterialAccess::PerSegment
-    } else if segment_count.checked_add(3) == Some(raw_material_count) {
-        ChainMaterialAccess::PerPoint
-    } else {
-        return Err(Error::InvalidNativeOutput {
-            operation,
-            output: "surface_material_count",
-            constraint: "1, segment_count, or segment_count + 3 for an open chain",
-        });
-    };
-    Ok(ChainRuntimeSurfaceMaterialLayout {
-        segment_count,
-        access,
-    })
-}
-
-#[inline]
-fn check_native_chain_segment_output_len(
-    operation: &'static str,
-    segment_count: i32,
-    actual_len: usize,
-) -> Result<()> {
-    if usize::try_from(segment_count) == Ok(actual_len) {
-        Ok(())
-    } else {
-        Err(Error::InvalidNativeOutput {
-            operation,
-            output: "segments",
-            constraint: "exactly segment_count entries",
-        })
-    }
-}
-
-unsafe fn try_read_segment_output(
-    resolver: &crate::core::identity_registry::OutputIdentityResolver<'_>,
-    requested: i32,
-    fill: impl FnOnce(*mut ffi::b2ShapeId, i32) -> i32,
-) -> Result<Vec<ShapeId>> {
-    unsafe {
-        crate::core::ffi_vec::try_read_mapped_from_ffi(requested, fill, |raw| resolver.shape(raw))
-    }
-}
-
-fn chain_segments_in_impl(operation: &'static str, chain: ChainCall<'_>) -> Result<Vec<ShapeId>> {
-    let id = raw_chain_id(chain.id());
-    let count =
-        check_native_chain_segment_count(operation, unsafe { ffi::b2Chain_GetSegmentCount(id) })?;
-    let segments = chain.with_output_identity_resolver(|resolver| unsafe {
-        try_read_segment_output(resolver, count, |ptr, count| {
-            ffi::b2Chain_GetSegments(id, ptr, count)
-        })
-    })?;
-    check_native_chain_segment_output_len(operation, count, segments.len())?;
-    Ok(segments)
-}
-
-#[cfg(test)]
-mod segment_output_tests {
-    use super::*;
-
-    fn test_registry() -> (
-        crate::id::IdBrand,
-        std::sync::Arc<crate::core::identity_registry::ActiveIdentityRegistry>,
-    ) {
-        let brand = crate::id::IdBrand::new(
-            ffi::b2WorldId {
-                index1: 4,
-                generation: 7,
-            },
-            crate::id::WorldToken::allocate().unwrap(),
-        )
-        .unwrap();
-        let registry = crate::core::identity_registry::ActiveIdentityRegistry::new(brand);
-        let body = registry
-            .register_body(ffi::b2BodyId {
-                index1: 1,
-                world0: brand.world0(),
-                generation: 1,
-            })
-            .unwrap();
-        for index1 in [2, 9] {
-            registry
-                .register_shape(raw_shape(index1, brand.world0()), body)
-                .unwrap();
-        }
-        (brand, registry)
-    }
-
-    fn raw_shape(index1: i32, world0: u16) -> ffi::b2ShapeId {
-        ffi::b2ShapeId {
-            index1,
-            world0,
-            generation: 1,
-        }
-    }
-
-    #[test]
-    fn segment_output_rejects_invalid_ids() {
-        let (brand, registry) = test_registry();
-        let error = registry
-            .with_output_resolver(|resolver| unsafe {
-                try_read_segment_output(resolver, 1, |ptr, _capacity| {
-                    ptr.write(raw_shape(1, brand.world0().wrapping_add(1)));
-                    1
-                })
-            })
-            .unwrap_err();
-        assert_eq!(error, Error::WrongWorld);
-
-        let error = registry
-            .with_output_resolver(|resolver| unsafe {
-                try_read_segment_output(resolver, 1, |ptr, _capacity| {
-                    ptr.write(raw_shape(0, brand.world0()));
-                    1
-                })
-            })
-            .unwrap_err();
-        assert_eq!(error, Error::InvalidShapeId);
-
-        let out = registry
-            .with_output_resolver(|resolver| unsafe {
-                try_read_segment_output(resolver, 1, |ptr, _capacity| {
-                    ptr.write(raw_shape(2, brand.world0()));
-                    1
-                })
-            })
-            .unwrap();
-        let raw = out[0].into_raw();
-        assert_eq!(raw.index1, 2);
-        assert_eq!(raw.world0, brand.world0());
-        assert_eq!(raw.generation, 1);
-    }
-
-    #[test]
-    fn native_chain_counts_and_material_layout_fail_closed() {
-        assert_eq!(
-            check_native_chain_segment_count("Chain::segment_count", 0),
-            Err(Error::InvalidNativeOutput {
-                operation: "Chain::segment_count",
-                output: "segment_count",
-                constraint: "a positive native int",
-            })
-        );
-        assert_eq!(
-            check_native_chain_material_layout("Chain::surface_material_count", 5, 1),
-            Err(Error::InvalidNativeOutput {
-                operation: "Chain::surface_material_count",
-                output: "surface_material_count",
-                constraint: "1, segment_count, or segment_count + 3 for an open chain",
-            })
-        );
-        assert_eq!(
-            check_native_chain_segment_output_len("Chain::segments", 2, 1),
-            Err(Error::InvalidNativeOutput {
-                operation: "Chain::segments",
-                output: "segments",
-                constraint: "exactly segment_count entries",
-            })
-        );
-
-        assert_eq!(
-            check_native_chain_material_layout("Chain::surface_material_count", 1, 4),
-            Ok(ChainRuntimeSurfaceMaterialLayout {
-                segment_count: 4,
-                access: ChainMaterialAccess::Single,
-            })
-        );
-        assert_eq!(
-            check_native_chain_material_layout("Chain::surface_material_count", 4, 4),
-            Ok(ChainRuntimeSurfaceMaterialLayout {
-                segment_count: 4,
-                access: ChainMaterialAccess::PerSegment,
-            })
-        );
-        assert_eq!(
-            check_native_chain_material_layout("Chain::surface_material_count", 4, 1),
-            Ok(ChainRuntimeSurfaceMaterialLayout {
-                segment_count: 1,
-                access: ChainMaterialAccess::PerPoint,
-            })
-        );
-    }
-}
-
-#[inline]
-fn chain_segment_count_impl(operation: &'static str, id: ChainId) -> Result<i32> {
-    check_native_chain_segment_count(operation, unsafe {
-        ffi::b2Chain_GetSegmentCount(raw_chain_id(id))
-    })
-}
-
-#[inline]
-fn chain_runtime_surface_material_layout_impl(
-    operation: &'static str,
-    id: ChainId,
-) -> Result<ChainRuntimeSurfaceMaterialLayout> {
-    let raw_count = unsafe { ffi::b2Chain_GetSurfaceMaterialCount(raw_chain_id(id)) };
-    let segment_count = unsafe { ffi::b2Chain_GetSegmentCount(raw_chain_id(id)) };
-    check_native_chain_material_layout(operation, raw_count, segment_count)
-}
-
-#[inline]
-fn chain_surface_material_count_impl(operation: &'static str, id: ChainId) -> Result<i32> {
-    Ok(chain_runtime_surface_material_layout_impl(operation, id)?.visible_count())
-}
-
-#[inline]
-fn chain_set_surface_material_impl(
-    operation: &'static str,
-    chain: ChainCall<'_>,
-    index: i32,
-    material: &SurfaceMaterial,
-    layout: ChainRuntimeSurfaceMaterialLayout,
-) -> Result<()> {
-    let id = chain.id();
-    match layout.access {
-        ChainMaterialAccess::Single => unsafe {
-            ffi::b2Chain_SetSurfaceMaterial(raw_chain_id(id), &material.0, 0)
-        },
-        ChainMaterialAccess::PerSegment => unsafe {
-            ffi::b2Chain_SetSurfaceMaterial(raw_chain_id(id), &material.0, index)
-        },
-        ChainMaterialAccess::PerPoint => {
-            let segments = chain_segments_in_impl(operation, chain)?;
-            let segment =
-                segments
-                    .get(index as usize)
-                    .copied()
-                    .ok_or(Error::InvalidNativeOutput {
-                        operation,
-                        output: "segments",
-                        constraint: "an entry for every valid material index",
-                    })?;
-            crate::shapes::shape_set_surface_material_impl(segment, material);
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-fn chain_surface_material_impl(
-    operation: &'static str,
-    chain: ChainCall<'_>,
-    index: i32,
-    layout: ChainRuntimeSurfaceMaterialLayout,
-) -> Result<SurfaceMaterial> {
-    let id = chain.id();
-    match layout.access {
-        ChainMaterialAccess::Single => SurfaceMaterial::from_raw(unsafe {
-            ffi::b2Chain_GetSurfaceMaterial(raw_chain_id(id), 0)
-        })
-        .map_err(|_| Error::InvalidNativeOutput {
-            operation,
-            output: "surface_material",
-            constraint: "a valid finite surface material",
-        }),
-        ChainMaterialAccess::PerSegment => SurfaceMaterial::from_raw(unsafe {
-            ffi::b2Chain_GetSurfaceMaterial(raw_chain_id(id), index)
-        })
-        .map_err(|_| Error::InvalidNativeOutput {
-            operation,
-            output: "surface_material",
-            constraint: "a valid finite surface material",
-        }),
-        ChainMaterialAccess::PerPoint => {
-            let segments = chain_segments_in_impl(operation, chain)?;
-            let segment =
-                segments
-                    .get(index as usize)
-                    .copied()
-                    .ok_or(Error::InvalidNativeOutput {
-                        operation,
-                        output: "segments",
-                        constraint: "an entry for every valid material index",
-                    })?;
-            crate::shapes::shape_surface_material_impl(segment)
-        }
-    }
-}
-
-fn check_chain_surface_material_index_in_range(
-    operation: &'static str,
-    index: i32,
-    count: i32,
-) -> Result<()> {
-    if 0 <= index && index < count {
-        Ok(())
-    } else {
-        Err(Error::index_out_of_range(
-            operation,
-            i64::from(index),
-            count as usize,
-        ))
-    }
-}
-
-impl<'w> Chain<'w> {
-    pub(crate) fn new(proof: ChainProof<'w>) -> Self {
-        Self { proof }
-    }
-
-    pub fn id(&self) -> ChainId {
-        self.proof.id()
-    }
-
-    pub fn segment_count(&self) -> Result<i32> {
-        self.proof
-            .call(|chain| chain_segment_count_impl("Chain::segment_count", chain.id()))
-    }
-
-    pub fn segments(&self) -> Result<Vec<ShapeId>> {
-        self.proof
-            .call(|chain| chain_segments_in_impl("Chain::segments", chain))
-    }
-
-    pub fn surface_material_count(&self) -> Result<i32> {
-        self.proof.call(|chain| {
-            chain_surface_material_count_impl("Chain::surface_material_count", chain.id())
-        })
-    }
-
-    pub fn set_surface_material(&mut self, index: i32, material: &SurfaceMaterial) -> Result<()> {
-        self.proof.call(|chain| {
-            const OPERATION: &str = "Chain::set_surface_material";
-            crate::shapes::check_surface_material_valid(OPERATION, material)?;
-            let layout = chain_runtime_surface_material_layout_impl(OPERATION, chain.id())?;
-            check_chain_surface_material_index_in_range(OPERATION, index, layout.visible_count())?;
-            chain_set_surface_material_impl(OPERATION, chain, index, material, layout)
-        })
-    }
-
-    pub fn surface_material(&self, index: i32) -> Result<SurfaceMaterial> {
-        self.proof.call(|chain| {
-            const OPERATION: &str = "Chain::surface_material";
-            let layout = chain_runtime_surface_material_layout_impl(OPERATION, chain.id())?;
-            check_chain_surface_material_index_in_range(OPERATION, index, layout.visible_count())?;
-            chain_surface_material_impl(OPERATION, chain, index, layout)
-        })
-    }
-
-    /// Destroy this chain immediately.
-    pub fn destroy(self) -> Result<()> {
-        self.proof.call(|chain| chain.destroy())
-    }
-}
-
-/// Pure Rust chain definition.
-#[derive(Clone, Debug)]
+/// Definition of a one-sided chain in body-local coordinates.
+/// Closed chains need at least three counterclockwise points. Open chains need at least two
+/// points and use one ghost point at each end.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChainDef {
-    points: Vec<Vec2>,
-    materials: Vec<SurfaceMaterial>,
-    material_source: ChainDefMaterialSource,
-    filter: crate::filter::Filter,
-    is_loop: bool,
-    enable_sensor_events: bool,
+    pub points: Vec<Vec2>,
+    /// One material for the whole chain or one for each segment, in order.
+    pub materials: Vec<SurfaceMaterial>,
+    pub filter: Filter,
+    pub is_loop: bool,
+    pub enable_sensor_events: bool,
+    /// Leading ghost point. By default an open chain extends its first edge.
+    pub ghost1: Option<Vec2>,
+    /// Trailing ghost point. By default an open chain extends its last edge.
+    pub ghost2: Option<Vec2>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum ChainDefMaterialSource {
-    Default,
-    Explicit,
-}
-
-struct PreparedChainDef {
-    raw: ffi::b2ChainDef,
-    _points: Vec<ffi::b2Vec2>,
-    _materials: Vec<ffi::b2SurfaceMaterial>,
-}
-
-impl PreparedChainDef {
-    fn as_raw(&self) -> &ffi::b2ChainDef {
-        &self.raw
+impl Default for ChainDef {
+    fn default() -> Self {
+        ensure_runtime_initialized();
+        let raw = unsafe { ffi::b2DefaultChainDef() };
+        Self {
+            points: Vec::new(),
+            materials: vec![unsafe { *raw.materials }.into()],
+            filter: raw.filter.into(),
+            is_loop: raw.isLoop,
+            enable_sensor_events: raw.enableSensorEvents,
+            ghost1: None,
+            ghost2: None,
+        }
     }
 }
 
 impl ChainDef {
-    fn draft() -> Self {
-        Self {
-            points: Vec::new(),
-            materials: [SurfaceMaterial::default()].into(),
-            material_source: ChainDefMaterialSource::Default,
-            filter: crate::filter::Filter::default(),
-            is_loop: false,
-            enable_sensor_events: false,
+    #[must_use]
+    pub fn new(points: impl IntoIterator<Item = impl Into<Vec2>>) -> Self {
+        Self::default().points(points)
+    }
+
+    #[must_use]
+    pub fn points(mut self, points: impl IntoIterator<Item = impl Into<Vec2>>) -> Self {
+        self.points = points.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn material(mut self, material: SurfaceMaterial) -> Self {
+        self.materials.clear();
+        self.materials.push(material);
+        self
+    }
+
+    #[must_use]
+    pub fn materials(mut self, materials: impl Into<Vec<SurfaceMaterial>>) -> Self {
+        self.materials = materials.into();
+        self
+    }
+
+    #[must_use]
+    pub const fn filter(mut self, filter: Filter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_loop(mut self, flag: bool) -> Self {
+        self.is_loop = flag;
+        self
+    }
+
+    #[must_use]
+    pub const fn enable_sensor_events(mut self, flag: bool) -> Self {
+        self.enable_sensor_events = flag;
+        self
+    }
+
+    #[must_use]
+    pub fn ghost1(mut self, point: impl Into<Vec2>) -> Self {
+        self.ghost1 = Some(point.into());
+        self
+    }
+
+    #[must_use]
+    pub fn ghost2(mut self, point: impl Into<Vec2>) -> Self {
+        self.ghost2 = Some(point.into());
+        self
+    }
+}
+
+/// Shared access to a live chain.
+#[derive(Copy, Clone)]
+pub struct ChainRef<'w> {
+    world: &'w World,
+    id: ChainId,
+}
+
+/// Exclusive access to a live chain.
+pub struct ChainMut<'w> {
+    world: &'w mut World,
+    id: ChainId,
+}
+
+impl fmt::Debug for ChainRef<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChainRef")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ChainMut<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChainMut")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl World {
+    /// Create a chain on a live body in this world.
+    pub fn create_chain(&mut self, body: BodyId, def: impl Borrow<ChainDef>) -> Result<ChainId> {
+        self.try_body_mut(body)?.create_chain(def)
+    }
+
+    /// Destroy a chain and all its segment shapes.
+    pub fn destroy_chain(&mut self, id: ChainId) -> bool {
+        let Some(chain) = self.chain_mut(id) else {
+            return false;
+        };
+        chain.destroy();
+        true
+    }
+
+    #[must_use]
+    pub fn chain(&self, id: ChainId) -> Option<ChainRef<'_>> {
+        self.try_chain(id).ok()
+    }
+
+    #[must_use]
+    pub fn chain_mut(&mut self, id: ChainId) -> Option<ChainMut<'_>> {
+        self.try_chain_mut(id).ok()
+    }
+
+    pub fn try_chain(&self, id: ChainId) -> Result<ChainRef<'_>> {
+        self.check_chain(id)?;
+        Ok(ChainRef { world: self, id })
+    }
+
+    pub fn try_chain_mut(&mut self, id: ChainId) -> Result<ChainMut<'_>> {
+        self.check_chain(id)?;
+        Ok(ChainMut { world: self, id })
+    }
+}
+
+impl BodyMut<'_> {
+    /// Attach a chain to this body. An open chain has one segment per pair of adjacent points.
+    pub fn create_chain(&mut self, def: impl Borrow<ChainDef>) -> Result<ChainId> {
+        const OPERATION: &str = "BodyMut::create_chain";
+        let def = def.borrow();
+        let points = &def.points;
+        let count = points.len();
+        let min_points = if def.is_loop { 3 } else { 2 };
+        // The native loop indexes the second following vertex with `i + 2`.
+        if !(min_points..i32::MAX as usize).contains(&count) {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "expected at least two points for an open chain or three for a closed loop",
+            ));
         }
-    }
-
-    /// Start building a new `ChainDef` from defaults.
-    pub fn builder() -> ChainDefBuilder {
-        ChainDefBuilder {
-            inner: Self::draft(),
+        let segment_count = if def.is_loop { count } else { count - 1 };
+        if (def.materials.len() != 1 && def.materials.len() != segment_count)
+            || !def.materials.iter().copied().all(valid_material)
+        {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "expected one valid material or one per segment",
+            ));
         }
-    }
-
-    /// Stored chain points, including Box2D's ghost points.
-    pub fn points(&self) -> &[Vec2] {
-        &self.points
-    }
-
-    /// Whether the chain is closed into a loop.
-    pub const fn is_loop(&self) -> bool {
-        self.is_loop
-    }
-
-    /// Collision filter used by the chain.
-    pub const fn filter(&self) -> crate::filter::Filter {
-        self.filter
-    }
-
-    /// Whether sensor begin/end events are enabled for the chain.
-    pub const fn sensor_events_enabled(&self) -> bool {
-        self.enable_sensor_events
-    }
-
-    /// Inspect the material layout supplied to the chain definition.
-    pub fn material_layout(&self) -> ChainDefMaterialLayout<'_> {
-        match (self.material_source, self.materials.as_slice()) {
-            (ChainDefMaterialSource::Default, [material]) => {
-                ChainDefMaterialLayout::Default(*material)
-            }
-            (ChainDefMaterialSource::Explicit, [material]) => {
-                ChainDefMaterialLayout::Single(*material)
-            }
-            (ChainDefMaterialSource::Explicit, materials) => {
-                ChainDefMaterialLayout::Multiple(materials)
-            }
-            (ChainDefMaterialSource::Default, _) => {
-                unreachable!("default chain material storage must contain exactly one entry")
-            }
+        if !points
+            .windows(2)
+            .all(|edge| points_separated(edge[0], edge[1]))
+        {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "chain edges must be finite and longer than linear slop",
+            ));
         }
-    }
+        let first = points[0];
+        let last = points[count - 1];
+        let mut raw = unsafe { ffi::b2DefaultChainDef() };
+        if def.is_loop {
+            if !points_separated(last, first) {
+                return Err(Error::invalid_argument(
+                    OPERATION,
+                    "closing edge must be longer than linear slop",
+                ));
+            }
+        } else {
+            let ghost1 = def.ghost1.unwrap_or_else(|| first + (first - points[1]));
+            let ghost2 = def
+                .ghost2
+                .unwrap_or_else(|| last + (last - points[count - 2]));
+            if !points_separated(ghost1, first) || !points_separated(last, ghost2) {
+                return Err(Error::invalid_argument(
+                    OPERATION,
+                    "ghost edges must be finite and longer than linear slop",
+                ));
+            }
+            raw.ghost1 = ghost1.into();
+            raw.ghost2 = ghost2.into();
+        }
 
-    /// Number of material entries visible to Box2D.
-    pub fn material_count(&self) -> usize {
-        self.material_layout().count()
-    }
+        let transform = self.transform();
+        let edges = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(segment_count);
+        if !edges
+            .into_iter()
+            .all(|(&first, &second)| valid_world_bounds(&[first, second], 0.0, transform))
+        {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "chain bounds exceed the broad-phase range",
+            ));
+        }
 
-    fn native_layout_is_valid(&self) -> bool {
-        let point_count = self.points.len();
-        let material_count = self.materials.len();
-        point_count >= 4
-            && point_count <= i32::MAX as usize
-            && material_count <= i32::MAX as usize
-            && (material_count == 1 || material_count == point_count)
-    }
-
-    fn prepare(&self) -> Result<PreparedChainDef> {
-        self.validate()?;
-        let points: Vec<ffi::b2Vec2> = self.points.iter().copied().map(Vec2::into_raw).collect();
-        let materials: Vec<ffi::b2SurfaceMaterial> = self
+        let points = Vec2::as_ffi_slice(points);
+        let materials: Vec<_> = def
             .materials
             .iter()
             .copied()
-            .map(SurfaceMaterial::into_raw)
+            .map(ffi::b2SurfaceMaterial::from)
             .collect();
-        let mut raw: ffi::b2ChainDef = crate::core::native_defaults::chain_def(materials.as_ptr());
         raw.points = points.as_ptr();
-        raw.count = i32::try_from(points.len()).expect("validated chain point count");
-        raw.materialCount = i32::try_from(materials.len()).expect("validated chain material count");
-        raw.filter = self.filter.into_raw();
-        raw.isLoop = self.is_loop;
-        raw.enableSensorEvents = self.enable_sensor_events;
-        Ok(PreparedChainDef {
-            raw,
-            _points: points,
-            _materials: materials,
+        raw.pointCount = count as i32;
+        raw.materials = materials.as_ptr();
+        raw.materialCount = materials.len() as i32;
+        raw.filter = def.filter.into();
+        raw.isLoop = def.is_loop;
+        raw.enableSensorEvents = def.enable_sensor_events;
+        let chain = unsafe { ffi::b2CreateChain(self.id().into_raw(), &raw) };
+        if chain.index1 == 0 {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "chain definition rejected",
+            ));
+        }
+        Ok(self.world().wrap_chain(chain))
+    }
+}
+
+impl<'w> ChainRef<'w> {
+    #[must_use]
+    pub const fn id(&self) -> ChainId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn world(&self) -> &'w World {
+        self.world
+    }
+
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        unsafe { ffi::b2Chain_GetSegmentCount(self.id.into_raw()) as usize }
+    }
+
+    /// Segment shape IDs in the same order as the chain's edges.
+    #[must_use]
+    pub fn segments(&self) -> Vec<ShapeId> {
+        // SAFETY: Box2D fills the prefix it reports, up to `capacity` segment IDs.
+        unsafe {
+            collect_ffi_vec(self.segment_count() as i32, |out, capacity| {
+                ffi::b2Chain_GetSegments(self.id.into_raw(), out, capacity)
+            })
+        }
+        .into_iter()
+        .map(|raw| self.world.wrap_shape(raw))
+        .collect()
+    }
+
+    /// Return the indexed segment's material if it exists.
+    #[must_use]
+    pub fn surface_material(&self, segment_index: usize) -> Option<SurfaceMaterial> {
+        (segment_index < self.segment_count()).then(|| {
+            unsafe { ffi::b2Chain_GetSurfaceMaterial(self.id.into_raw(), segment_index as i32) }
+                .into()
         })
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ChainDefBuilder {
-    inner: ChainDef,
-}
-
-impl ChainDefBuilder {
-    pub fn points<I, P>(mut self, points: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<crate::types::Vec2>,
-    {
-        self.inner.points = points.into_iter().map(Into::into).collect();
-        self
-    }
-    pub fn is_loop(mut self, v: bool) -> Self {
-        self.inner.is_loop = v;
-        self
-    }
-    pub fn filter(mut self, f: crate::filter::Filter) -> Self {
-        self.inner.filter = f;
-        self
-    }
-    pub fn enable_sensor_events(mut self, v: bool) -> Self {
-        self.inner.enable_sensor_events = v;
-        self
-    }
-    pub fn single_material(self, material: &SurfaceMaterial) -> Self {
-        self.materials(core::slice::from_ref(material))
-    }
-    pub fn materials(mut self, mats: &[SurfaceMaterial]) -> Self {
-        if mats.is_empty() {
-            self.inner.materials = [SurfaceMaterial::default()].into();
-            self.inner.material_source = ChainDefMaterialSource::Default;
-        } else {
-            self.inner.materials = mats.to_vec();
-            self.inner.material_source = ChainDefMaterialSource::Explicit;
+impl ChainMut<'_> {
+    #[must_use]
+    pub fn as_ref(&self) -> ChainRef<'_> {
+        ChainRef {
+            world: self.world,
+            id: self.id,
         }
-        self
     }
-    pub fn build(self) -> Result<ChainDef> {
-        self.inner.validate()?;
-        Ok(self.inner)
+
+    #[must_use]
+    pub const fn id(&self) -> ChainId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn world(&self) -> &World {
+        self.world
+    }
+
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.as_ref().segment_count()
+    }
+
+    #[must_use]
+    pub fn segments(&self) -> Vec<ShapeId> {
+        self.as_ref().segments()
+    }
+
+    #[must_use]
+    pub fn surface_material(&self, segment_index: usize) -> Option<SurfaceMaterial> {
+        self.as_ref().surface_material(segment_index)
+    }
+
+    /// Replace one segment's material, invalidating recycled contacts and waking touching bodies.
+    pub fn set_surface_material(
+        &mut self,
+        segment_index: usize,
+        material: SurfaceMaterial,
+    ) -> Result<()> {
+        const OPERATION: &str = "ChainMut::set_surface_material";
+        if segment_index >= self.segment_count() {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "segment index is out of range",
+            ));
+        }
+        if !valid_material(material) {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid surface material",
+            ));
+        }
+        let segment = self.segments()[segment_index];
+        Self::apply_material(&[segment], material);
+        Ok(())
+    }
+
+    /// Replace every segment's material, invalidating recycled contacts and waking touching bodies.
+    pub fn set_all_surface_materials(&mut self, material: SurfaceMaterial) -> Result<()> {
+        if !valid_material(material) {
+            return Err(Error::invalid_argument(
+                "ChainMut::set_all_surface_materials",
+                "invalid surface material",
+            ));
+        }
+        Self::apply_material(&self.segments(), material);
+        Ok(())
+    }
+
+    fn apply_material(segments: &[ShapeId], material: SurfaceMaterial) {
+        let raw_material = material.into();
+        for &segment in segments {
+            unsafe { ffi::b2Shape_SetSurfaceMaterial(segment.into_raw(), &raw_material) };
+        }
+        if let Some(first) = segments.first() {
+            unsafe { ffi::b2Body_WakeTouching(ffi::b2Shape_GetBody(first.into_raw())) };
+        }
+    }
+
+    pub fn destroy(self) {
+        for id in self.segments() {
+            self.world.user_data_store_mut().remove(
+                UserDataKind::Shape,
+                id.index1(),
+                id.generation(),
+            );
+        }
+        unsafe { ffi::b2DestroyChain(self.id.into_raw()) };
     }
 }
 
-impl From<ChainDef> for ChainDefBuilder {
-    fn from(def: ChainDef) -> Self {
-        Self { inner: def }
-    }
+/// Outcome reported by Box2D when merging polygons into chains.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ChainStatus {
+    Success,
+    CornerTouch,
+    Overlap,
 }
 
-pub(crate) fn check_chain_def_valid(def: &ChainDef) -> Result<()> {
-    if !def.native_layout_is_valid() {
-        return Err(Error::InvalidChainDef);
-    }
-    if !def.points.iter().copied().all(Vec2::is_valid) {
-        return Err(Error::InvalidChainDef);
-    }
-    let length_units_per_meter = crate::core::foundation::current_length_units_per_meter()?;
-    if !crate::shapes::geometry::points_have_minimum_pairwise_separation(
-        &def.points,
-        length_units_per_meter,
-    )
-    .map_err(|_| Error::InvalidChainDef)?
-    {
-        return Err(Error::InvalidChainDef);
-    }
-
-    if def.material_source == ChainDefMaterialSource::Default && def.materials.len() != 1 {
-        return Err(Error::InvalidChainDef);
-    }
-    for material in &def.materials {
-        crate::shapes::check_surface_material_valid("ChainDef::validate", material)
-            .map_err(|_| Error::InvalidChainDef)?;
-    }
-
-    Ok(())
+/// Closed contour without a repeated closing vertex.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChainLoop {
+    pub points: Vec<Vec2>,
 }
 
-fn create_chain_for_body(
-    creation: crate::world::OwnerCreation<'_>,
-    body: crate::world::BodyCall<'_>,
-    def: &ChainDef,
-) -> Result<ChainId> {
-    let prepared = match def.prepare() {
-        Ok(prepared) => prepared,
-        Err(error) => return creation.abort(error),
+/// The chain builder's status and any contours it produced.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChainBuildResult {
+    pub status: ChainStatus,
+    pub chains: Vec<ChainLoop>,
+}
+
+/// Merge polygons in a common local coordinate frame into closed contours.
+///
+/// The effective tolerance is at least Box2D's linear slop. Returns [`Error::InvalidArgument`]
+/// for invalid tolerances, polygons, or vertices outside the builder's grid.
+pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> Result<ChainBuildResult> {
+    const OPERATION: &str = "compute_chains";
+    let tolerance = weld_tolerance.max(linear_slop());
+    let cell_size = 2.0 * tolerance;
+    if !is_non_negative(weld_tolerance) || !(tolerance * tolerance).is_finite() {
+        return Err(Error::invalid_argument(OPERATION, "invalid weld tolerance"));
+    }
+
+    // Box2D sums all vertices and allocates growing arrays of points and edge pairs.
+    const MAX_VERTICES: i32 = i32::MAX / (2 * size_of::<Vec2>() as i32);
+    let too_many_vertices =
+        || Error::invalid_argument(OPERATION, "too many chain builder vertices");
+    if polygons.len() > (MAX_VERTICES / 3) as usize {
+        return Err(too_many_vertices());
+    }
+    let mut vertex_count = 0i32;
+    let mut raw_polygons = Vec::with_capacity(polygons.len());
+    for polygon in polygons {
+        if !polygon.is_valid() {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid chain builder polygon",
+            ));
+        }
+        let raw = polygon.as_raw();
+        vertex_count = vertex_count
+            .checked_add(raw.count)
+            .filter(|&count| count <= MAX_VERTICES)
+            .ok_or_else(too_many_vertices)?;
+        // The next smaller f32 leaves room for adjacent cells. The splitting pass uses
+        // cells at least twice as large as the welding pass.
+        const MAX_GRID_COORD: f32 = i32::MAX as f32;
+        if polygon.vertices().iter().any(|point| {
+            (point.x / cell_size).abs().max((point.y / cell_size).abs()) >= MAX_GRID_COORD
+        }) {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "polygon vertex outside the chain builder grid",
+            ));
+        }
+        raw_polygons.push(*raw);
+    }
+
+    struct NativeChains(ffi::b2ChainResult);
+
+    impl Drop for NativeChains {
+        fn drop(&mut self) {
+            unsafe { ffi::b2FreeChains(&mut self.0) };
+        }
+    }
+
+    let raw = NativeChains(unsafe {
+        ffi::b2ComputeChains(raw_polygons.as_ptr(), raw_polygons.len() as i32, tolerance)
+    });
+    let status = match raw.0.status {
+        ffi::b2ChainStatus_b2_chainStatusSuccess => ChainStatus::Success,
+        ffi::b2ChainStatus_b2_chainStatusCornerTouch => ChainStatus::CornerTouch,
+        ffi::b2ChainStatus_b2_chainStatusOverlap => ChainStatus::Overlap,
+        _ => unreachable!("unknown Box2D chain status"),
     };
-    let segment_count = if def.is_loop() {
-        def.points.len()
+    let chains = if raw.0.chainCount <= 0 || raw.0.chains.is_null() {
+        Vec::new()
     } else {
-        def.points.len() - 3
+        // SAFETY: The result owns these initialized arrays until NativeChains frees them.
+        let chains = unsafe { slice::from_raw_parts(raw.0.chains, raw.0.chainCount as usize) };
+        chains
+            .iter()
+            .map(|chain| {
+                let points = if chain.count <= 0 || chain.points.is_null() {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(chain.points, chain.count as usize) }
+                };
+                ChainLoop {
+                    points: points.iter().copied().map(Vec2::from).collect(),
+                }
+            })
+            .collect()
     };
-    let pending = match body.reserve_chain_creation(segment_count) {
-        Ok(pending) => pending,
-        Err(error) => return creation.abort(error),
-    };
-    let raw = unsafe { ffi::b2CreateChain(body.id().into_raw(), prepared.as_raw()) };
-    let mut native = match body.claim_created_chain(raw) {
-        Ok(native) => native,
-        Err(error) => return creation.abort(error),
-    };
-    let bound = match body.bind_created_chain(pending, raw) {
-        Ok(bound) => bound,
-        Err(error) => return creation.abort(error),
-    };
-    creation.finish(|| {
-        let id = bound.publish();
-        native.commit();
-        id
-    })
-}
-
-impl ChainDef {
-    pub fn validate(&self) -> Result<()> {
-        check_chain_def_valid(self)
-    }
-}
-
-impl Body<'_> {
-    /// Create a chain attached to this body and return its storage id.
-    pub fn create_chain(&mut self, def: &ChainDef) -> Result<ChainId> {
-        let (creation, body) = self.proof.begin_creation()?;
-        create_chain_for_body(creation, body, def)
-    }
+    Ok(ChainBuildResult { status, chains })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BodyDef, Circle, Position, Rot, ShapeDef};
 
     #[test]
-    fn chain_creation_registers_chain_and_segment_identities_before_returning() {
-        let mut world = crate::Foundation::initialize_default()
-            .unwrap()
-            .create_world(
-                crate::Foundation::get()
-                    .expect("Foundation must be initialized before constructing a WorldDef")
-                    .world_def(),
-            )
+    fn two_point_open_chain_and_welded_triangle_create_native_segments() {
+        let mut world = World::default();
+        let ground = world.create_body(BodyDef::static_body());
+        let open = world
+            .create_chain(ground, ChainDef::new([[2.0, 0.0], [1.0, 0.0]]))
             .unwrap();
-        let body = world
-            .create_body(
-                crate::Foundation::get()
-                    .expect("Foundation must be initialized before constructing a BodyDef")
-                    .body_builder()
-                    .build()
-                    .unwrap(),
-            )
-            .unwrap();
-        let def = ChainDef::builder()
-            .points([
-                Vec2::new(-2.0, 0.0),
-                Vec2::new(-1.0, 0.0),
-                Vec2::new(1.0, 0.0),
-                Vec2::new(2.0, 0.0),
-            ])
-            .build()
-            .unwrap();
-        let chain = world.body(body).unwrap().create_chain(&def).unwrap();
-        let segments = world.chain(chain).unwrap().segments().unwrap();
-        let core = world.core();
+        assert_eq!(world.chain(open).unwrap().segment_count(), 1);
 
-        assert_eq!(core.check_chain(chain), Ok(()));
-        assert!(!segments.is_empty());
-        assert!(
-            segments
-                .iter()
-                .all(|&segment| core.check_shape(segment).is_ok())
-        );
+        let triangle = Polygon::from_points(&[Vec2::ZERO, Vec2::X, Vec2::Y], 0.0).unwrap();
+        let result = compute_chains(&[triangle], 0.0).unwrap();
+        assert_eq!(result.status, ChainStatus::Success);
+        let [contour]: [ChainLoop; 1] = result.chains.try_into().unwrap();
+        assert_eq!(contour.points.len(), 3);
+        let closed = world
+            .create_chain(ground, ChainDef::new(contour.points).is_loop(true))
+            .unwrap();
+        assert_eq!(world.chain(closed).unwrap().segment_count(), 3);
     }
 
     #[test]
-    fn chain_builder_rejects_nonadjacent_points_within_linear_slop_at_build() {
-        let _foundation = crate::Foundation::initialize_default().unwrap();
-        assert_eq!(
-            ChainDef::builder()
-                .points([
-                    Vec2::new(0.0, 0.0),
-                    Vec2::new(1.0, 0.0),
-                    Vec2::new(0.001, 0.0),
-                    Vec2::new(2.0, 0.0),
-                ])
-                .build()
-                .unwrap_err(),
-            Error::InvalidChainDef
-        );
+    fn chain_builder_reports_invalid_tolerance_and_grid_coordinates() {
+        let tile = Polygon::square(1.0);
+        for tolerance in [-1.0, f32::NAN, f32::MAX] {
+            assert!(matches!(
+                compute_chains(&[tile], tolerance),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+        let distant = Polygon::offset_box(512.0, 1.0, [1.0e9, 0.0], Rot::IDENTITY);
+        assert!(matches!(
+            compute_chains(&[distant], 0.01),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn updating_chain_material_wakes_resting_contacts_and_changes_tangent_speed() {
+        for update_all in [false, true] {
+            let mut world = World::default();
+            let ground = world.create_body(BodyDef::static_body());
+            let material = SurfaceMaterial::default().friction(1.0);
+            let chain = world
+                .create_chain(
+                    ground,
+                    ChainDef::new([[10.0, 0.0], [-10.0, 0.0]]).material(material),
+                )
+                .unwrap();
+            let rider = world.create_body(
+                BodyDef::dynamic()
+                    .position(Position::new(0.0, 1.0))
+                    .fixed_rotation(true),
+            );
+            world
+                .create_circle_shape(
+                    rider,
+                    ShapeDef::default().material(material),
+                    Circle::unit(0.5),
+                )
+                .unwrap();
+            for _ in 0..180 {
+                world.step(1.0 / 60.0, 4);
+            }
+            let resting = world.body(rider).unwrap();
+            assert!(!resting.is_awake());
+            assert_eq!(resting.contact_data().len(), 1);
+
+            let mut chain = world.chain_mut(chain).unwrap();
+            let conveyor = material.tangent_speed(3.0);
+            if update_all {
+                chain.set_all_surface_materials(conveyor).unwrap();
+            } else {
+                chain.set_surface_material(0, conveyor).unwrap();
+            }
+            assert!(world.body(rider).unwrap().is_awake());
+            world.step(1.0 / 60.0, 4);
+            assert!(world.body(rider).unwrap().linear_velocity().x.abs() > 0.01);
+        }
     }
 }

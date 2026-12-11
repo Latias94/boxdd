@@ -1,808 +1,204 @@
-//! Standalone low-level collision geometry helpers.
+//! Standalone casts, contact manifolds, distance, and time of impact.
 //!
-//! This module wraps Box2D's standalone collision algorithms without exposing raw FFI
-//! structs. It is intentionally more explicit than the high-level `World` query API and
-//! is useful when you want to run geometric tests or contact-manifold generation without
-//! a world instance.
-//!
-//! Pairwise distance, cast, and manifold APIs run in shape A's local frame: callers pass
-//! the transform and translation of B in A, and outputs are returned in A. World poses are
-//! deliberately outside this module's contract.
+//! Pair queries take shape B's pose relative to shape A. Their geometry and transforms use
+//! local `f32` coordinates, independent of the world's precision.
 
-use crate::{
-    core::{
-        foundation::transient_native_lease,
-        math::{Rot, Transform},
-    },
-    error::{Error, Result},
-    query::Aabb,
-    shapes::{Capsule, ChainSegment, Circle, Polygon, Segment},
-    types::Vec2,
-};
+use core::ptr;
+
 use boxdd_sys::ffi;
-use core::fmt;
 
-/// Maximum number of points supported by a Box2D shape proxy.
-pub const MAX_SHAPE_PROXY_POINTS: usize = ffi::B2_MAX_POLYGON_VERTICES as usize;
-
-/// Maximum number of points in a standalone collision manifold.
-pub const MAX_LOCAL_MANIFOLD_POINTS: usize = 2;
-
-const _: () = {
-    assert!(core::mem::size_of::<Vec2>() == core::mem::size_of::<ffi::b2Vec2>());
-    assert!(core::mem::align_of::<Vec2>() == core::mem::align_of::<ffi::b2Vec2>());
+use crate::contact::LocalManifold;
+use crate::core::global::{ensure_native_hooks_initialized, ensure_runtime_initialized};
+use crate::{
+    Capsule, ChainSegment, Circle, MAX_POLYGON_VERTICES, Polygon, Rot, Segment, ShapeProxy,
+    Transform, Vec2,
 };
 
-#[inline]
-fn check_collision_vec2_valid(
-    operation: &'static str,
-    argument: &'static str,
-    value: Vec2,
-) -> Result<()> {
-    if value.is_valid() {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            argument,
-            "a finite vector",
-        ))
+fn valid_fraction(fraction: f32) -> bool {
+    fraction.is_finite() && fraction >= 0.0
+}
+
+fn checked_transform(transform: Transform) -> ffi::b2Transform {
+    assert!(transform.is_valid(), "invalid collision transform");
+    transform.into()
+}
+
+fn checked_circle(circle: &Circle) -> ffi::b2Circle {
+    assert!(circle.is_valid(), "invalid circle");
+    (*circle).into()
+}
+
+fn checked_capsule(capsule: &Capsule) -> ffi::b2Capsule {
+    assert!(capsule.is_valid(), "invalid capsule");
+    (*capsule).into()
+}
+
+fn assert_non_degenerate(points: [Vec2; 2], operation: &str) {
+    let length_squared = (points[1] - points[0]).length_squared();
+    assert!(
+        length_squared.is_finite() && length_squared > f32::EPSILON,
+        "degenerate {operation}"
+    );
+}
+
+fn checked_segment(segment: &Segment) -> ffi::b2Segment {
+    assert!(segment.is_valid(), "invalid segment");
+    (*segment).into()
+}
+
+fn checked_chain_segment(segment: &ChainSegment) -> ffi::b2ChainSegment {
+    assert!(
+        segment.ghost1.is_finite() && segment.ghost2.is_finite(),
+        "invalid chain segment ghost points"
+    );
+    assert_non_degenerate(
+        [segment.segment.point1, segment.segment.point2],
+        "chain segment",
+    );
+    (*segment).into()
+}
+
+fn checked_cast_input(input: ShapeCastInput) -> ffi::b2ShapeCastInput {
+    assert!(
+        input.translation.is_finite() && valid_fraction(input.max_fraction),
+        "invalid shape cast input"
+    );
+    ffi::b2ShapeCastInput {
+        proxy: *raw_proxy(&input.proxy),
+        translation: input.translation.into(),
+        maxFraction: input.max_fraction,
+        canEncroach: input.can_encroach,
     }
 }
 
-#[inline]
-fn check_collision_rot_valid(
-    operation: &'static str,
-    argument: &'static str,
-    value: Rot,
-) -> Result<()> {
-    if value.is_valid() {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            argument,
-            "a normalized finite rotation",
-        ))
-    }
+/// Ray cast in the target shape's coordinate frame.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RayCastInput {
+    pub origin: Vec2,
+    pub translation: Vec2,
+    pub max_fraction: f32,
 }
 
-#[inline]
-fn check_collision_transform_valid(operation: &'static str, value: Transform) -> Result<()> {
-    if value.is_valid() {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            "transform_b_in_a",
-            "a finite rigid transform",
-        ))
-    }
-}
-
-#[inline]
-fn check_collision_non_negative_finite_scalar(
-    operation: &'static str,
-    argument: &'static str,
-    value: f32,
-) -> Result<()> {
-    if crate::is_valid_float(value) && value >= 0.0 {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            argument,
-            "a finite value greater than or equal to zero",
-        ))
-    }
-}
-
-#[inline]
-fn check_collision_finite_scalar(
-    operation: &'static str,
-    argument: &'static str,
-    value: f32,
-) -> Result<()> {
-    if crate::is_valid_float(value) {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            argument,
-            "a finite value",
-        ))
-    }
-}
-
-#[inline]
-fn check_collision_non_negative_int(
-    operation: &'static str,
-    argument: &'static str,
-    value: i32,
-) -> Result<()> {
-    if value >= 0 {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            argument,
-            "a non-negative native int",
-        ))
-    }
-}
-
-#[inline]
-fn collision_unit_vector_is_valid(value: Vec2) -> bool {
-    value.is_valid() && (1.0 - (value.x * value.x + value.y * value.y)).abs() < 100.0 * f32::EPSILON
-}
-
-#[inline]
-fn check_collision_unit_interval_scalar(
-    operation: &'static str,
-    argument: &'static str,
-    value: f32,
-) -> Result<()> {
-    if crate::is_valid_float(value) && (0.0..=1.0).contains(&value) {
-        Ok(())
-    } else {
-        Err(Error::invalid_argument(
-            operation,
-            argument,
-            "a finite value in 0.0..=1.0",
-        ))
-    }
-}
-
-struct RayCastAxisInput {
-    origin: f32,
-    translation: f32,
-    lower: f32,
-    upper: f32,
-    enter_normal: Vec2,
-    exit_normal: Vec2,
-}
-
-struct RayCastAxisState {
-    tmin: f32,
-    tmax: f32,
-    normal: Vec2,
-}
-
-#[inline]
-fn ray_cast_axis(input: RayCastAxisInput, state: &mut RayCastAxisState) -> bool {
-    if input.translation.abs() < f32::EPSILON {
-        return input.lower <= input.origin && input.origin <= input.upper;
-    }
-
-    let inv_translation = 1.0 / input.translation;
-    let mut t1 = (input.lower - input.origin) * inv_translation;
-    let mut t2 = (input.upper - input.origin) * inv_translation;
-    let mut n1 = input.enter_normal;
-    let mut n2 = input.exit_normal;
-
-    if t1 > t2 {
-        core::mem::swap(&mut t1, &mut t2);
-        core::mem::swap(&mut n1, &mut n2);
-    }
-
-    if t1 > state.tmin {
-        state.tmin = t1;
-        state.normal = n1;
-    }
-
-    if t2 < state.tmax {
-        state.tmax = t2;
-    }
-
-    state.tmin <= state.tmax
-}
-
-/// A Box2D point-cloud proxy used by distance, shape-cast, and TOI algorithms.
-///
-/// Construction fails when the iterator is empty, contains more than
-/// [`MAX_SHAPE_PROXY_POINTS`] points, or contains invalid Box2D coordinates/radius data.
-#[doc(alias = "shape_proxy")]
-#[derive(Copy, Clone)]
-pub struct ShapeProxy {
-    raw: ffi::b2ShapeProxy,
-}
-
-impl ShapeProxy {
-    /// Build a proxy from `1..=MAX_SHAPE_PROXY_POINTS` valid points and an external radius.
-    pub fn new<I, P>(points: I, radius: f32) -> Result<Self>
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<Vec2>,
-    {
-        let (raw_points, count) = collect_shape_proxy_points("ShapeProxy::new", points, radius)?;
-        Ok(Self {
-            raw: ffi::b2ShapeProxy {
-                points: raw_points,
-                count,
-                radius,
-            },
-        })
-    }
-
-    /// Build a proxy and apply a rigid transform to every stored point.
-    #[doc(alias = "b2MakeOffsetProxy")]
-    pub fn offset_from_points<I, P>(points: I, radius: f32, transform: Transform) -> Result<Self>
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<Vec2>,
-    {
-        Self::offset_from_points_for(
-            "ShapeProxy::offset_from_points",
-            "points/transform",
-            points,
-            radius,
-            transform,
-        )
-    }
-
-    pub(crate) fn offset_from_points_for<I, P>(
-        operation: &'static str,
-        transformed_argument: &'static str,
-        points: I,
-        radius: f32,
-        transform: Transform,
-    ) -> Result<Self>
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<Vec2>,
-    {
-        let (mut raw_points, count) = collect_shape_proxy_points(operation, points, radius)?;
-        if !transform.is_valid() {
-            return Err(Error::invalid_argument(
-                operation,
-                "transform",
-                "a finite rigid transform",
-            ));
+impl RayCastInput {
+    #[must_use]
+    pub fn new(origin: impl Into<Vec2>, translation: impl Into<Vec2>) -> Self {
+        Self {
+            origin: origin.into(),
+            translation: translation.into(),
+            max_fraction: 1.0,
         }
-        for point in raw_points.iter_mut().take(count as usize) {
-            let transformed = transform.transform_point(Vec2::from_raw(*point));
-            if !transformed.is_valid() {
-                return Err(Error::invalid_argument(
-                    operation,
-                    transformed_argument,
-                    "a transform whose proxy points remain finite",
-                ));
-            }
-            *point = transformed.into_raw();
-        }
-        Ok(Self {
-            raw: ffi::b2ShapeProxy {
-                points: raw_points,
-                count,
-                radius,
-            },
-        })
     }
 
-    /// The points stored in this proxy.
-    #[inline]
-    pub fn points(&self) -> &[Vec2] {
-        let count = self.count();
-        unsafe { core::slice::from_raw_parts(self.raw.points.as_ptr().cast::<Vec2>(), count) }
+    #[must_use]
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
+        self.max_fraction = max_fraction;
+        self
     }
 
-    /// The number of points stored in this proxy.
-    #[inline]
-    pub fn count(&self) -> usize {
-        self.raw.count.clamp(0, MAX_SHAPE_PROXY_POINTS as i32) as usize
-    }
-
-    /// The proxy's external radius.
-    #[inline]
-    pub fn radius(&self) -> f32 {
-        self.raw.radius
-    }
-
-    /// Validate this proxy for Box2D standalone collision algorithms.
-    pub fn validate(&self) -> Result<()> {
-        if !(1..=MAX_SHAPE_PROXY_POINTS as i32).contains(&self.raw.count) {
-            return Err(Error::invalid_argument(
-                "ShapeProxy::validate",
-                "points",
-                "between 1 and Box2D's maximum shape-proxy point count",
-            ));
-        }
-        check_collision_non_negative_finite_scalar(
-            "ShapeProxy::validate",
-            "radius",
-            self.raw.radius,
-        )?;
-        for point in self.points().iter().copied() {
-            check_collision_vec2_valid("ShapeProxy::validate", "points", point)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn into_raw(self) -> ffi::b2ShapeProxy {
-        self.raw
-    }
-
-    #[inline]
-    fn raw(self) -> ffi::b2ShapeProxy {
-        self.into_raw()
+    pub(crate) fn into_raw(self) -> ffi::b2RayCastInput {
+        ensure_runtime_initialized();
+        let raw = ffi::b2RayCastInput {
+            origin: self.origin.into(),
+            translation: self.translation.into(),
+            maxFraction: self.max_fraction,
+        };
+        assert!(
+            self.origin.is_finite()
+                && self.translation.is_finite()
+                && valid_fraction(self.max_fraction)
+                && unsafe { ffi::b2IsValidRay(&raw) },
+            "invalid ray cast input"
+        );
+        raw
     }
 }
 
-fn collect_shape_proxy_points<I, P>(
-    operation: &'static str,
-    points: I,
-    radius: f32,
-) -> Result<([ffi::b2Vec2; MAX_SHAPE_PROXY_POINTS], i32)>
-where
-    I: IntoIterator<Item = P>,
-    P: Into<Vec2>,
-{
-    check_collision_non_negative_finite_scalar(operation, "radius", radius)?;
-    let mut raw_points = [ffi::b2Vec2 { x: 0.0, y: 0.0 }; MAX_SHAPE_PROXY_POINTS];
-    let mut count = 0usize;
-
-    for point in points {
-        if count == MAX_SHAPE_PROXY_POINTS {
-            return Err(Error::invalid_argument(
-                operation,
-                "points",
-                "no more than Box2D's maximum shape-proxy point count",
-            ));
-        }
-        let point = point.into();
-        check_collision_vec2_valid(operation, "points", point)?;
-        raw_points[count] = point.into_raw();
-        count += 1;
-    }
-
-    if count == 0 {
-        return Err(Error::invalid_argument(
-            operation,
-            "points",
-            "at least one point",
-        ));
-    }
-
-    Ok((raw_points, count as i32))
-}
-
-impl fmt::Debug for ShapeProxy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShapeProxy")
-            .field("points", &self.points())
-            .field("radius", &self.radius())
-            .finish()
-    }
-}
-
-/// Input for shape-specific casts against circles, capsules, segments, and polygons.
-#[doc(alias = "shape_cast_input")]
+/// Sweep a shape proxy expressed in the target shape's coordinate frame.
 #[derive(Copy, Clone, Debug)]
 pub struct ShapeCastInput {
-    pub(crate) proxy: ShapeProxy,
-    pub(crate) translation: Vec2,
-    pub(crate) max_fraction: f32,
-    pub(crate) can_encroach: bool,
+    pub proxy: ShapeProxy,
+    pub translation: Vec2,
+    pub max_fraction: f32,
+    pub can_encroach: bool,
 }
 
 impl ShapeCastInput {
-    /// Build a shape cast over `proxy` moving by `translation`.
-    #[inline]
-    pub fn new<T: Into<Vec2>>(proxy: ShapeProxy, translation: T) -> Result<Self> {
-        let input = Self {
+    #[must_use]
+    pub fn new(proxy: ShapeProxy, translation: impl Into<Vec2>) -> Self {
+        Self {
             proxy,
             translation: translation.into(),
             max_fraction: 1.0,
             can_encroach: false,
-        };
-        input.validate()?;
-        Ok(input)
+        }
     }
 
-    /// Limit the portion of `translation` considered by the cast.
-    #[inline]
-    pub fn with_max_fraction(mut self, max_fraction: f32) -> Result<Self> {
-        check_collision_unit_interval_scalar(
-            "ShapeCastInput::with_max_fraction",
-            "max_fraction",
-            max_fraction,
-        )?;
+    #[must_use]
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
-        Ok(self)
+        self
     }
 
-    /// Allow encroachment when initially touching.
-    #[inline]
-    pub fn with_can_encroach(mut self, can_encroach: bool) -> Self {
+    /// Allow shapes with a radius to move slightly closer when already touching.
+    #[must_use]
+    pub const fn can_encroach(mut self, can_encroach: bool) -> Self {
         self.can_encroach = can_encroach;
         self
     }
 
-    #[inline]
-    pub const fn proxy(self) -> ShapeProxy {
-        self.proxy
-    }
-
-    #[inline]
-    pub const fn translation(self) -> Vec2 {
-        self.translation
-    }
-
-    #[inline]
-    pub const fn max_fraction(self) -> f32 {
-        self.max_fraction
-    }
-
-    #[inline]
-    pub const fn can_encroach(self) -> bool {
-        self.can_encroach
-    }
-
-    /// Validate this input before crossing the Box2D FFI boundary.
-    pub fn validate(&self) -> Result<()> {
-        self.proxy.validate()?;
-        check_collision_vec2_valid("ShapeCastInput::validate", "translation", self.translation)?;
-        check_collision_unit_interval_scalar(
-            "ShapeCastInput::validate",
-            "max_fraction",
-            self.max_fraction,
-        )
-    }
-
-    #[inline]
-    pub fn into_raw(self) -> ffi::b2ShapeCastInput {
-        ffi::b2ShapeCastInput {
-            proxy: self.proxy.into_raw(),
-            translation: self.translation.into_raw(),
-            maxFraction: self.max_fraction,
-            canEncroach: self.can_encroach,
-        }
+    fn into_raw(self) -> ffi::b2ShapeCastInput {
+        checked_cast_input(self)
     }
 }
 
-/// Warm-start cache for repeated GJK distance calls.
-#[doc(alias = "simplex_cache")]
-#[derive(Copy, Clone)]
-pub struct SimplexCache {
-    raw: ffi::b2SimplexCache,
-}
-
-impl Default for SimplexCache {
-    fn default() -> Self {
-        Self {
-            raw: ffi::b2SimplexCache {
-                count: 0,
-                indexA: [0; 3],
-                indexB: [0; 3],
-            },
-        }
-    }
-}
-
-impl SimplexCache {
-    /// Create a zeroed cache for the first distance query.
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Reset the cache to its initial zeroed state.
-    #[inline]
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// The number of cached simplex points.
-    #[inline]
-    pub fn count(&self) -> usize {
-        self.raw.count.min(3) as usize
-    }
-
-    /// Cached simplex indices for shape A.
-    #[inline]
-    pub fn index_a(&self) -> &[u8] {
-        &self.raw.indexA[..self.count()]
-    }
-
-    /// Cached simplex indices for shape B.
-    #[inline]
-    pub fn index_b(&self) -> &[u8] {
-        &self.raw.indexB[..self.count()]
-    }
-
-    #[inline]
-    fn raw_mut(&mut self) -> *mut ffi::b2SimplexCache {
-        &mut self.raw
-    }
-
-    fn validate_for(
-        &self,
-        operation: &'static str,
-        proxy_a_count: usize,
-        proxy_b_count: usize,
-    ) -> Result<()> {
-        let count = usize::from(self.raw.count);
-        if count > 3 {
-            return Err(Error::invalid_argument(
-                operation,
-                "cache.count",
-                "a simplex point count in 0..=3",
-            ));
-        }
-        if self.raw.indexA[..count]
-            .iter()
-            .any(|index| usize::from(*index) >= proxy_a_count)
-        {
-            return Err(Error::invalid_argument(
-                operation,
-                "cache.index_a",
-                "indices within shape A's proxy points",
-            ));
-        }
-        if self.raw.indexB[..count]
-            .iter()
-            .any(|index| usize::from(*index) >= proxy_b_count)
-        {
-            return Err(Error::invalid_argument(
-                operation,
-                "cache.index_b",
-                "indices within shape B's proxy points",
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_native_for(
-        &self,
-        operation: &'static str,
-        proxy_a_count: usize,
-        proxy_b_count: usize,
-    ) -> Result<()> {
-        self.validate_for(operation, proxy_a_count, proxy_b_count)
-            .map_err(|_| Error::InvalidNativeOutput {
-                operation,
-                output: "simplex_cache",
-                constraint: "at most three in-range proxy point indices",
-            })
-    }
-}
-
-impl fmt::Debug for SimplexCache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SimplexCache")
-            .field("count", &self.count())
-            .field("index_a", &self.index_a())
-            .field("index_b", &self.index_b())
-            .finish()
-    }
-}
-
-fn commit_native_simplex_cache(
-    cache: Option<&mut SimplexCache>,
-    staged: SimplexCache,
-    operation: &'static str,
-    proxy_a_count: usize,
-    proxy_b_count: usize,
-) -> Result<()> {
-    staged.validate_native_for(operation, proxy_a_count, proxy_b_count)?;
-    if let Some(cache) = cache {
-        *cache = staged;
-    }
-    Ok(())
-}
-
-/// A contact point expressed in shape A's local frame.
-///
-/// Unlike [`crate::types::ManifoldPoint`], this is purely geometric data from a
-/// standalone collision query. It does not contain solver impulses or persistence state.
-#[doc(alias = "local_manifold_point")]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct LocalManifoldPoint {
-    /// Contact point in shape A's local frame.
-    pub point: Vec2,
-    /// Signed separation; negative values indicate penetration.
-    pub separation: f32,
-    /// Stable feature-pair identifier supplied by Box2D.
-    pub id: u16,
-}
-
-impl LocalManifoldPoint {
-    #[inline]
-    pub fn from_raw(raw: ffi::b2LocalManifoldPoint) -> Result<Self> {
-        let point = Self::from_raw_unvalidated(raw);
-        point.validate_for("LocalManifoldPoint::from_raw")?;
-        Ok(point)
-    }
-
-    #[inline]
-    const fn from_raw_unvalidated(raw: ffi::b2LocalManifoldPoint) -> Self {
-        Self {
-            point: Vec2::from_raw(raw.point),
-            separation: raw.separation,
-            id: raw.id,
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.validate_for("LocalManifoldPoint::validate")
-    }
-
-    fn validate_for(&self, operation: &'static str) -> Result<()> {
-        check_collision_vec2_valid(operation, "point", self.point)?;
-        check_collision_finite_scalar(operation, "separation", self.separation)
-    }
-
-    #[inline]
-    pub const fn into_raw(self) -> ffi::b2LocalManifoldPoint {
-        ffi::b2LocalManifoldPoint {
-            point: self.point.into_raw(),
-            separation: self.separation,
-            id: self.id,
-        }
-    }
-}
-
-/// Pure geometric contact manifold expressed in shape A's local frame.
-///
-/// `normal` points from shape A to shape B whenever that direction is defined. For coincident
-/// geometry, Box2D emits a zero normal; Safe Rust replaces it with the deterministic positive-X
-/// unit vector. Every point returned by [`Self::points`] is also expressed in A's frame. Convert
-/// them with shape A's pose only at a presentation or world-query boundary; standalone collision
-/// never consumes world coordinates.
-#[doc(alias = "local_manifold")]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
-pub struct LocalManifold {
-    pub normal: Vec2,
-    pub contact_points: [LocalManifoldPoint; MAX_LOCAL_MANIFOLD_POINTS],
-    pub point_count: i32,
-}
-
-impl LocalManifold {
-    /// The initialized contact points in this manifold.
-    #[inline]
-    pub fn points(&self) -> &[LocalManifoldPoint] {
-        &self.contact_points[..self.point_count()]
-    }
-
-    /// The number of initialized contact points.
-    #[inline]
-    pub fn point_count(&self) -> usize {
-        self.point_count.clamp(0, MAX_LOCAL_MANIFOLD_POINTS as i32) as usize
-    }
-
-    /// Whether this query found no contact points.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.point_count() == 0
-    }
-
-    #[inline]
-    pub fn from_raw(raw: ffi::b2LocalManifold) -> Result<Self> {
-        let manifold = Self::from_raw_unvalidated(raw);
-        manifold.validate_for("LocalManifold::from_raw")?;
-        Ok(manifold)
-    }
-
-    #[inline]
-    fn from_native(operation: &'static str, raw: ffi::b2LocalManifold) -> Result<Self> {
-        let mut manifold = Self::from_raw_unvalidated(raw);
-        // Box2D deliberately returns a zero normal for coincident centers. The contact direction
-        // is undefined there, so expose a deterministic unit vector instead of weakening the Safe
-        // value invariant or rejecting otherwise valid native output.
-        if manifold.point_count > 0 && manifold.normal == Vec2::ZERO {
-            manifold.normal = Vec2::new(1.0, 0.0);
-        }
-        manifold
-            .validate_for(operation)
-            .map_err(|_| Error::InvalidNativeOutput {
-                operation,
-                output: "local_manifold",
-                constraint: "zero to two finite contact points and a unit normal when non-empty",
-            })?;
-        Ok(manifold)
-    }
-
-    #[inline]
-    fn from_raw_unvalidated(raw: ffi::b2LocalManifold) -> Self {
-        Self {
-            normal: Vec2::from_raw(raw.normal),
-            contact_points: raw.points.map(LocalManifoldPoint::from_raw_unvalidated),
-            point_count: raw.pointCount,
-        }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.validate_for("LocalManifold::validate")
-    }
-
-    fn validate_for(&self, operation: &'static str) -> Result<()> {
-        if !(0..=MAX_LOCAL_MANIFOLD_POINTS as i32).contains(&self.point_count) {
-            return Err(Error::invalid_argument(
-                operation,
-                "point_count",
-                "a contact point count in 0..=2",
-            ));
-        }
-        check_collision_vec2_valid(operation, "normal", self.normal)?;
-        if self.point_count > 0 && !collision_unit_vector_is_valid(self.normal) {
-            return Err(Error::invalid_argument(
-                operation,
-                "normal",
-                "a finite unit vector when the manifold is non-empty",
-            ));
-        }
-        for point in self.points() {
-            point.validate_for(operation)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub fn into_raw(self) -> ffi::b2LocalManifold {
-        ffi::b2LocalManifold {
-            normal: self.normal.into_raw(),
-            points: self.contact_points.map(LocalManifoldPoint::into_raw),
-            pointCount: self.point_count,
-        }
-    }
-}
-
-/// Result of [`segment_distance`].
-#[doc(alias = "segment_distance_result")]
+/// Sweep shape B against stationary shape A. The pose and translation are in A's frame.
 #[derive(Copy, Clone, Debug)]
-pub struct SegmentDistanceResult {
-    pub closest1: Vec2,
-    pub closest2: Vec2,
-    pub fraction1: f32,
-    pub fraction2: f32,
-    pub distance_squared: f32,
+pub struct ShapeCastPairInput {
+    pub proxy_a: ShapeProxy,
+    pub proxy_b: ShapeProxy,
+    pub transform_b_in_a: Transform,
+    pub translation_b_in_a: Vec2,
+    pub max_fraction: f32,
+    pub can_encroach: bool,
 }
 
-impl SegmentDistanceResult {
-    #[inline]
-    pub fn from_raw(raw: ffi::b2SegmentDistanceResult) -> Result<Self> {
-        let result = Self {
-            closest1: Vec2::from_raw(raw.closest1),
-            closest2: Vec2::from_raw(raw.closest2),
-            fraction1: raw.fraction1,
-            fraction2: raw.fraction2,
-            distance_squared: raw.distanceSquared,
-        };
-        result.validate_for("SegmentDistanceResult::from_raw")?;
-        Ok(result)
+impl ShapeCastPairInput {
+    #[must_use]
+    pub fn new(
+        proxy_a: ShapeProxy,
+        proxy_b: ShapeProxy,
+        transform_b_in_a: Transform,
+        translation_b_in_a: impl Into<Vec2>,
+    ) -> Self {
+        Self {
+            proxy_a,
+            proxy_b,
+            transform_b_in_a,
+            translation_b_in_a: translation_b_in_a.into(),
+            max_fraction: 1.0,
+            can_encroach: false,
+        }
     }
 
-    fn from_native(operation: &'static str, raw: ffi::b2SegmentDistanceResult) -> Result<Self> {
-        Self::from_raw(raw).map_err(|_| Error::InvalidNativeOutput {
-            operation,
-            output: "segment_distance",
-            constraint: "finite points, unit-interval fractions, and a non-negative squared distance",
-        })
+    #[must_use]
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
+        self.max_fraction = max_fraction;
+        self
     }
 
-    pub fn validate(&self) -> Result<()> {
-        self.validate_for("SegmentDistanceResult::validate")
-    }
-
-    fn validate_for(&self, operation: &'static str) -> Result<()> {
-        check_collision_vec2_valid(operation, "closest1", self.closest1)?;
-        check_collision_vec2_valid(operation, "closest2", self.closest2)?;
-        check_collision_unit_interval_scalar(operation, "fraction1", self.fraction1)?;
-        check_collision_unit_interval_scalar(operation, "fraction2", self.fraction2)?;
-        check_collision_non_negative_finite_scalar(
-            operation,
-            "distance_squared",
-            self.distance_squared,
-        )
+    /// Allow shapes with a radius to move slightly closer when already touching.
+    #[must_use]
+    pub const fn can_encroach(mut self, can_encroach: bool) -> Self {
+        self.can_encroach = can_encroach;
+        self
     }
 }
 
-/// Low-level ray-cast or shape-cast output.
-#[doc(alias = "cast_output")]
-#[derive(Copy, Clone, Debug)]
+/// Standalone cast result in the stationary shape's frame.
+/// An initial overlap reports a hit with a zero fraction and zero normal.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CastOutput {
     pub normal: Vec2,
     pub point: Vec2,
@@ -811,582 +207,590 @@ pub struct CastOutput {
     pub hit: bool,
 }
 
-impl CastOutput {
-    pub const MISS: Self = Self {
-        normal: Vec2::ZERO,
-        point: Vec2::ZERO,
-        fraction: 0.0,
-        iterations: 0,
-        hit: false,
-    };
-
-    #[inline]
-    pub fn from_raw(raw: ffi::b2CastOutput) -> Result<Self> {
-        let output = Self {
-            normal: Vec2::from_raw(raw.normal),
-            point: Vec2::from_raw(raw.point),
+impl From<ffi::b2CastOutput> for CastOutput {
+    fn from(raw: ffi::b2CastOutput) -> Self {
+        Self {
+            normal: raw.normal.into(),
+            point: raw.point.into(),
             fraction: raw.fraction,
             iterations: raw.iterations,
             hit: raw.hit,
-        };
-        output.validate_for("CastOutput::from_raw")?;
-        Ok(output)
-    }
-
-    pub(crate) fn from_native(operation: &'static str, raw: ffi::b2CastOutput) -> Result<Self> {
-        let output = Self {
-            normal: Vec2::from_raw(raw.normal),
-            point: Vec2::from_raw(raw.point),
-            fraction: raw.fraction,
-            iterations: raw.iterations,
-            hit: raw.hit,
-        };
-        output
-            .validate_for(operation)
-            .map_err(|_| Error::InvalidNativeOutput {
-                operation,
-                output: "cast_output",
-                constraint: "finite hit data, a unit-interval fraction, and non-negative iterations",
-            })?;
-        Ok(output)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.validate_for("CastOutput::validate")
-    }
-
-    fn validate_for(&self, operation: &'static str) -> Result<()> {
-        check_collision_vec2_valid(operation, "normal", self.normal)?;
-        check_collision_vec2_valid(operation, "point", self.point)?;
-        check_collision_unit_interval_scalar(operation, "fraction", self.fraction)?;
-        check_collision_non_negative_int(operation, "iterations", self.iterations)?;
-        if self.hit && self.fraction > 0.0 && !collision_unit_vector_is_valid(self.normal) {
-            return Err(Error::invalid_argument(
-                operation,
-                "normal",
-                "a finite unit vector for a non-overlap hit",
-            ));
         }
-        if self.hit
-            && self.fraction == 0.0
-            && self.normal != Vec2::ZERO
-            && !collision_unit_vector_is_valid(self.normal)
-        {
-            return Err(Error::invalid_argument(
-                operation,
-                "normal",
-                "a finite unit vector, or zero for an initial overlap",
-            ));
-        }
-        Ok(())
     }
 }
 
-/// Input for [`shape_distance`], evaluated entirely in shape A's local frame.
-#[doc(alias = "distance_input")]
+// Defense in depth: Box2D indexes fixed-size arrays with `count`, so verify invariants before FFI.
+pub(crate) fn raw_proxy(proxy: &ShapeProxy) -> &ffi::b2ShapeProxy {
+    let raw = proxy.as_raw();
+    assert!(
+        (1..=MAX_POLYGON_VERTICES as i32).contains(&raw.count)
+            && raw.radius.is_finite()
+            && raw.radius >= 0.0
+            && raw.points[..raw.count as usize]
+                .iter()
+                .all(|point| Vec2::from(*point).is_finite()),
+        "invalid shape proxy"
+    );
+    raw
+}
+
+fn raw_polygon(polygon: &Polygon) -> &ffi::b2Polygon {
+    ensure_runtime_initialized();
+    let raw = polygon.as_raw();
+    assert!(
+        (3..=MAX_POLYGON_VERTICES as i32).contains(&raw.count),
+        "invalid polygon vertex count"
+    );
+    raw
+}
+
+/// Cast a ray against a circle in local space.
+#[must_use]
+pub fn cast_ray_circle(circle: &Circle, input: RayCastInput) -> CastOutput {
+    unsafe { ffi::b2CastRayCircle(&checked_circle(circle), &input.into_raw()) }.into()
+}
+
+/// Cast a ray against a capsule in local space.
+#[must_use]
+pub fn cast_ray_capsule(capsule: &Capsule, input: RayCastInput) -> CastOutput {
+    unsafe { ffi::b2CastRayCapsule(&checked_capsule(capsule), &input.into_raw()) }.into()
+}
+
+/// Cast a ray against a segment. With `one_sided`, rays from the left side miss.
+#[must_use]
+pub fn cast_ray_segment(segment: &Segment, input: RayCastInput, one_sided: bool) -> CastOutput {
+    unsafe { ffi::b2CastRaySegment(&checked_segment(segment), &input.into_raw(), one_sided) }.into()
+}
+
+/// Cast a ray against a convex polygon in local space.
+#[must_use]
+pub fn cast_ray_polygon(polygon: &Polygon, input: RayCastInput) -> CastOutput {
+    unsafe { ffi::b2CastRayPolygon(raw_polygon(polygon), &input.into_raw()) }.into()
+}
+
+/// Sweep a proxy against a circle in local space.
+#[must_use]
+pub fn cast_shape_circle(circle: &Circle, input: ShapeCastInput) -> CastOutput {
+    ensure_runtime_initialized();
+    unsafe { ffi::b2CastShapeCircle(&checked_circle(circle), &input.into_raw()) }.into()
+}
+
+/// Sweep a proxy against a capsule in local space.
+#[must_use]
+pub fn cast_shape_capsule(capsule: &Capsule, input: ShapeCastInput) -> CastOutput {
+    ensure_runtime_initialized();
+    unsafe { ffi::b2CastShapeCapsule(&checked_capsule(capsule), &input.into_raw()) }.into()
+}
+
+/// Sweep a proxy against a segment in local space.
+#[must_use]
+pub fn cast_shape_segment(segment: &Segment, input: ShapeCastInput) -> CastOutput {
+    ensure_runtime_initialized();
+    unsafe { ffi::b2CastShapeSegment(&checked_segment(segment), &input.into_raw()) }.into()
+}
+
+/// Sweep a proxy against a polygon in local space.
+#[must_use]
+pub fn cast_shape_polygon(polygon: &Polygon, input: ShapeCastInput) -> CastOutput {
+    unsafe { ffi::b2CastShapePolygon(raw_polygon(polygon), &input.into_raw()) }.into()
+}
+
+/// Sweep shape B against stationary shape A and report the hit in A's frame.
+#[must_use]
+pub fn cast_shape(input: ShapeCastPairInput) -> CastOutput {
+    ensure_runtime_initialized();
+    assert!(
+        input.translation_b_in_a.is_finite() && valid_fraction(input.max_fraction),
+        "invalid shape cast pair input"
+    );
+    let raw = ffi::b2ShapeCastPairInput {
+        proxyA: *raw_proxy(&input.proxy_a),
+        proxyB: *raw_proxy(&input.proxy_b),
+        transform: checked_transform(input.transform_b_in_a),
+        translationB: input.translation_b_in_a.into(),
+        maxFraction: input.max_fraction,
+        canEncroach: input.can_encroach,
+    };
+    unsafe { ffi::b2CastShape(&raw) }.into()
+}
+
+/// Cached support vertices for GJK. Use a fresh cache for each shape pair and reuse it as the pair
+/// moves. Call [`Self::clear`] when either shape's geometry changes.
+#[derive(Copy, Clone, Debug)]
+pub struct SimplexCache(ffi::b2SimplexCache);
+
+impl Default for SimplexCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SimplexCache {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(ffi::b2SimplexCache {
+            count: 0,
+            indexA: [0; 3],
+            indexB: [0; 3],
+        })
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.0.count as usize
+    }
+
+    #[must_use]
+    pub fn index_a(&self) -> &[u8] {
+        &self.0.indexA[..self.count()]
+    }
+
+    #[must_use]
+    pub fn index_b(&self) -> &[u8] {
+        &self.0.indexB[..self.count()]
+    }
+
+    fn for_pair(&mut self, count_a: i32, count_b: i32) -> &mut ffi::b2SimplexCache {
+        // An incompatible cache can index uninitialized vertices in Box2D's local point cloud.
+        if self
+            .index_a()
+            .iter()
+            .any(|&index| i32::from(index) >= count_a)
+            || self
+                .index_b()
+                .iter()
+                .any(|&index| i32::from(index) >= count_b)
+        {
+            self.clear();
+        }
+        &mut self.0
+    }
+}
+
+/// Compute a circle-circle contact manifold in A's frame.
+#[must_use]
+pub fn collide_circles(a: &Circle, b: &Circle, transform_b_in_a: Transform) -> LocalManifold {
+    ensure_runtime_initialized();
+    unsafe {
+        ffi::b2CollideCircles(
+            &checked_circle(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a capsule-circle contact manifold in A's frame.
+#[must_use]
+pub fn collide_capsule_and_circle(
+    a: &Capsule,
+    b: &Circle,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    ensure_runtime_initialized();
+    unsafe {
+        ffi::b2CollideCapsuleAndCircle(
+            &checked_capsule(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a segment-circle contact manifold in A's frame.
+#[must_use]
+pub fn collide_segment_and_circle(
+    a: &Segment,
+    b: &Circle,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    ensure_runtime_initialized();
+    unsafe {
+        ffi::b2CollideSegmentAndCircle(
+            &checked_segment(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a polygon-circle contact manifold in A's frame.
+#[must_use]
+pub fn collide_polygon_and_circle(
+    a: &Polygon,
+    b: &Circle,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    unsafe {
+        ffi::b2CollidePolygonAndCircle(
+            raw_polygon(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a capsule-capsule contact manifold in A's frame.
+#[must_use]
+pub fn collide_capsules(a: &Capsule, b: &Capsule, transform_b_in_a: Transform) -> LocalManifold {
+    ensure_runtime_initialized();
+    assert_non_degenerate([a.center1, a.center2], "capsule");
+    assert_non_degenerate([b.center1, b.center2], "capsule");
+    unsafe {
+        ffi::b2CollideCapsules(
+            &checked_capsule(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a segment-capsule contact manifold in A's frame.
+#[must_use]
+pub fn collide_segment_and_capsule(
+    a: &Segment,
+    b: &Capsule,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    ensure_runtime_initialized();
+    assert_non_degenerate([b.center1, b.center2], "capsule");
+    assert_non_degenerate([a.point1, a.point2], "segment");
+    unsafe {
+        ffi::b2CollideSegmentAndCapsule(
+            &checked_segment(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a polygon-capsule contact manifold in A's frame.
+#[must_use]
+pub fn collide_polygon_and_capsule(
+    a: &Polygon,
+    b: &Capsule,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    assert_non_degenerate([b.center1, b.center2], "capsule");
+    unsafe {
+        ffi::b2CollidePolygonAndCapsule(
+            raw_polygon(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a polygon-polygon contact manifold in A's frame.
+#[must_use]
+pub fn collide_polygons(a: &Polygon, b: &Polygon, transform_b_in_a: Transform) -> LocalManifold {
+    unsafe {
+        ffi::b2CollidePolygons(
+            raw_polygon(a),
+            raw_polygon(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a segment-polygon contact manifold in A's frame.
+#[must_use]
+pub fn collide_segment_and_polygon(
+    a: &Segment,
+    b: &Polygon,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    assert_non_degenerate([a.point1, a.point2], "segment");
+    unsafe {
+        ffi::b2CollideSegmentAndPolygon(
+            &checked_segment(a),
+            raw_polygon(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a one-sided chain segment-circle contact manifold in A's frame.
+#[must_use]
+pub fn collide_chain_segment_and_circle(
+    a: &ChainSegment,
+    b: &Circle,
+    transform_b_in_a: Transform,
+) -> LocalManifold {
+    ensure_runtime_initialized();
+    unsafe {
+        ffi::b2CollideChainSegmentAndCircle(
+            &checked_chain_segment(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
+}
+
+/// Compute a one-sided chain segment-capsule contact manifold in A's frame.
+#[must_use]
+pub fn collide_chain_segment_and_capsule(
+    a: &ChainSegment,
+    b: &Capsule,
+    transform_b_in_a: Transform,
+    cache: &mut SimplexCache,
+) -> LocalManifold {
+    assert_non_degenerate([b.center1, b.center2], "capsule");
+    ensure_runtime_initialized();
+    unsafe {
+        ffi::b2CollideChainSegmentAndCapsule(
+            &checked_chain_segment(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+            cache.for_pair(2, 2),
+        )
+    }
+    .into()
+}
+
+/// Compute a one-sided chain segment-polygon contact manifold in A's frame.
+#[must_use]
+pub fn collide_chain_segment_and_polygon(
+    a: &ChainSegment,
+    b: &Polygon,
+    transform_b_in_a: Transform,
+    cache: &mut SimplexCache,
+) -> LocalManifold {
+    let b = raw_polygon(b);
+    unsafe {
+        ffi::b2CollideChainSegmentAndPolygon(
+            &checked_chain_segment(a),
+            b,
+            checked_transform(transform_b_in_a),
+            cache.for_pair(2, b.count),
+        )
+    }
+    .into()
+}
+
+/// Closest points and their fractions along each of two line segments.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SegmentDistanceResult {
+    pub closest1: Vec2,
+    pub closest2: Vec2,
+    pub fraction1: f32,
+    pub fraction2: f32,
+    pub distance_squared: f32,
+}
+
+/// Compute the closest points on two segments, clamping to their endpoints.
+#[must_use]
+pub fn segment_distance(
+    p1: impl Into<Vec2>,
+    q1: impl Into<Vec2>,
+    p2: impl Into<Vec2>,
+    q2: impl Into<Vec2>,
+) -> SegmentDistanceResult {
+    let raw = unsafe {
+        ffi::b2ComputeSegmentDistance(
+            p1.into().into(),
+            q1.into().into(),
+            p2.into().into(),
+            q2.into().into(),
+        )
+    };
+    SegmentDistanceResult {
+        closest1: raw.closest1.into(),
+        closest2: raw.closest2.into(),
+        fraction1: raw.fraction1,
+        fraction2: raw.fraction2,
+        distance_squared: raw.distanceSquared,
+    }
+}
+
+/// Distance query between two proxies with B's pose expressed in A's local frame.
 #[derive(Copy, Clone, Debug)]
 pub struct DistanceInput {
-    pub(crate) proxy_a: ShapeProxy,
-    pub(crate) proxy_b: ShapeProxy,
-    /// Transform of shape B in shape A's local frame.
-    pub(crate) transform_b_in_a: Transform,
-    pub(crate) use_radii: bool,
+    pub proxy_a: ShapeProxy,
+    pub proxy_b: ShapeProxy,
+    pub transform_b_in_a: Transform,
+    pub use_radii: bool,
 }
 
 impl DistanceInput {
-    /// Build distance input with `use_radii = false`.
-    ///
-    /// `transform_b_in_a` maps shape B's local coordinates into shape A's local frame.
-    #[inline]
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         proxy_a: ShapeProxy,
         proxy_b: ShapeProxy,
         transform_b_in_a: Transform,
-    ) -> Result<Self> {
-        let input = Self {
+    ) -> Self {
+        Self {
             proxy_a,
             proxy_b,
             transform_b_in_a,
             use_radii: false,
-        };
-        input.validate()?;
-        Ok(input)
+        }
     }
 
-    /// Set whether proxy radii should affect the distance result.
-    #[inline]
-    pub fn with_radii(mut self, use_radii: bool) -> Self {
+    #[must_use]
+    pub const fn use_radii(mut self, use_radii: bool) -> Self {
         self.use_radii = use_radii;
         self
     }
-
-    #[inline]
-    pub const fn proxy_a(self) -> ShapeProxy {
-        self.proxy_a
-    }
-
-    #[inline]
-    pub const fn proxy_b(self) -> ShapeProxy {
-        self.proxy_b
-    }
-
-    #[inline]
-    pub const fn transform_b_in_a(self) -> Transform {
-        self.transform_b_in_a
-    }
-
-    #[inline]
-    pub const fn use_radii(self) -> bool {
-        self.use_radii
-    }
-
-    /// Validate this input before crossing the Box2D FFI boundary.
-    pub fn validate(&self) -> Result<()> {
-        self.proxy_a.validate()?;
-        self.proxy_b.validate()?;
-        check_collision_transform_valid("DistanceInput::validate", self.transform_b_in_a)?;
-        Ok(())
-    }
-
-    #[inline]
-    pub fn into_raw(self) -> ffi::b2DistanceInput {
-        ffi::b2DistanceInput {
-            proxyA: self.proxy_a.raw(),
-            proxyB: self.proxy_b.raw(),
-            transform: self.transform_b_in_a.into_raw(),
-            useRadii: self.use_radii,
-        }
-    }
 }
 
-/// Output from [`shape_distance`], expressed in shape A's local frame.
-#[doc(alias = "distance_output")]
-#[derive(Copy, Clone, Debug)]
+/// Witness points and normal in A's frame. The distance is zero for overlapping shapes.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DistanceOutput {
     pub point_a: Vec2,
     pub point_b: Vec2,
+    /// Points from A to B and is undefined at zero distance.
     pub normal: Vec2,
     pub distance: f32,
     pub iterations: i32,
     pub simplex_count: i32,
 }
 
-impl DistanceOutput {
-    #[inline]
-    pub fn from_raw(raw: ffi::b2DistanceOutput) -> Result<Self> {
-        let output = Self {
-            point_a: Vec2::from_raw(raw.pointA),
-            point_b: Vec2::from_raw(raw.pointB),
-            normal: Vec2::from_raw(raw.normal),
-            distance: raw.distance,
-            iterations: raw.iterations,
-            simplex_count: raw.simplexCount,
-        };
-        output.validate_for("DistanceOutput::from_raw")?;
-        Ok(output)
-    }
-
-    fn from_native(operation: &'static str, raw: ffi::b2DistanceOutput) -> Result<Self> {
-        let output = Self {
-            point_a: Vec2::from_raw(raw.pointA),
-            point_b: Vec2::from_raw(raw.pointB),
-            normal: Vec2::from_raw(raw.normal),
-            distance: raw.distance,
-            iterations: raw.iterations,
-            simplex_count: raw.simplexCount,
-        };
-        output
-            .validate_for(operation)
-            .map_err(|_| Error::InvalidNativeOutput {
-                operation,
-                output: "distance_output",
-                constraint: "finite points and distance with valid normal and non-negative counters",
-            })?;
-        Ok(output)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.validate_for("DistanceOutput::validate")
-    }
-
-    fn validate_for(&self, operation: &'static str) -> Result<()> {
-        check_collision_vec2_valid(operation, "point_a", self.point_a)?;
-        check_collision_vec2_valid(operation, "point_b", self.point_b)?;
-        check_collision_vec2_valid(operation, "normal", self.normal)?;
-        check_collision_non_negative_finite_scalar(operation, "distance", self.distance)?;
-        check_collision_non_negative_int(operation, "iterations", self.iterations)?;
-        check_collision_non_negative_int(operation, "simplex_count", self.simplex_count)?;
-        if self.distance > 0.0 && !collision_unit_vector_is_valid(self.normal) {
-            return Err(Error::invalid_argument(
-                operation,
-                "normal",
-                "a finite unit vector when distance is positive",
-            ));
-        }
-        if self.distance == 0.0
-            && self.normal != Vec2::ZERO
-            && !collision_unit_vector_is_valid(self.normal)
-        {
-            return Err(Error::invalid_argument(
-                operation,
-                "normal",
-                "a finite unit vector, or zero when distance is zero",
-            ));
-        }
-        Ok(())
+/// Compute closest points and update the supplied simplex cache.
+#[must_use]
+pub fn shape_distance(input: DistanceInput, cache: &mut SimplexCache) -> DistanceOutput {
+    ensure_native_hooks_initialized();
+    let raw = ffi::b2DistanceInput {
+        proxyA: *raw_proxy(&input.proxy_a),
+        proxyB: *raw_proxy(&input.proxy_b),
+        transform: checked_transform(input.transform_b_in_a),
+        useRadii: input.use_radii,
+    };
+    let cache = cache.for_pair(raw.proxyA.count, raw.proxyB.count);
+    let result = unsafe { ffi::b2ComputeShapeDistance(&raw, cache, ptr::null_mut(), 0) };
+    DistanceOutput {
+        point_a: result.pointA.into(),
+        point_b: result.pointB.into(),
+        normal: result.normal.into(),
+        distance: result.distance,
+        iterations: result.iterations,
+        simplex_count: result.simplexCount,
     }
 }
 
-/// Input for [`shape_cast`], evaluated entirely in shape A's local frame.
-#[doc(alias = "shape_cast_pair_input")]
-#[derive(Copy, Clone, Debug)]
-pub struct ShapeCastPairInput {
-    pub(crate) proxy_a: ShapeProxy,
-    pub(crate) proxy_b: ShapeProxy,
-    /// Transform of shape B in shape A's local frame.
-    pub(crate) transform_b_in_a: Transform,
-    /// Translation of shape B expressed in shape A's local frame.
-    pub(crate) translation_b_in_a: Vec2,
-    pub(crate) max_fraction: f32,
-    pub(crate) can_encroach: bool,
-}
-
-impl ShapeCastPairInput {
-    /// Build a shape cast where B starts at `transform_b_in_a` and moves by
-    /// `translation_b_in_a`, both expressed in shape A's local frame.
-    #[inline]
-    pub fn new<V: Into<Vec2>>(
-        proxy_a: ShapeProxy,
-        proxy_b: ShapeProxy,
-        transform_b_in_a: Transform,
-        translation_b_in_a: V,
-    ) -> Result<Self> {
-        let input = Self {
-            proxy_a,
-            proxy_b,
-            transform_b_in_a,
-            translation_b_in_a: translation_b_in_a.into(),
-            max_fraction: 1.0,
-            can_encroach: false,
-        };
-        input.validate()?;
-        Ok(input)
-    }
-
-    /// Limit the portion of `translation_b_in_a` considered by the cast.
-    #[inline]
-    pub fn with_max_fraction(mut self, max_fraction: f32) -> Result<Self> {
-        check_collision_unit_interval_scalar(
-            "ShapeCastPairInput::with_max_fraction",
-            "max_fraction",
-            max_fraction,
-        )?;
-        self.max_fraction = max_fraction;
-        Ok(self)
-    }
-
-    /// Allow shapes with radius to encroach slightly when initially touching.
-    #[inline]
-    pub fn with_can_encroach(mut self, can_encroach: bool) -> Self {
-        self.can_encroach = can_encroach;
-        self
-    }
-
-    #[inline]
-    pub const fn proxy_a(self) -> ShapeProxy {
-        self.proxy_a
-    }
-
-    #[inline]
-    pub const fn proxy_b(self) -> ShapeProxy {
-        self.proxy_b
-    }
-
-    #[inline]
-    pub const fn transform_b_in_a(self) -> Transform {
-        self.transform_b_in_a
-    }
-
-    #[inline]
-    pub const fn translation_b_in_a(self) -> Vec2 {
-        self.translation_b_in_a
-    }
-
-    #[inline]
-    pub const fn max_fraction(self) -> f32 {
-        self.max_fraction
-    }
-
-    #[inline]
-    pub const fn can_encroach(self) -> bool {
-        self.can_encroach
-    }
-
-    /// Validate this input before crossing the Box2D FFI boundary.
-    pub fn validate(&self) -> Result<()> {
-        self.proxy_a.validate()?;
-        self.proxy_b.validate()?;
-        check_collision_transform_valid("ShapeCastPairInput::validate", self.transform_b_in_a)?;
-        check_collision_vec2_valid(
-            "ShapeCastPairInput::validate",
-            "translation_b_in_a",
-            self.translation_b_in_a,
-        )?;
-        check_collision_unit_interval_scalar(
-            "ShapeCastPairInput::validate",
-            "max_fraction",
-            self.max_fraction,
-        )?;
-        Ok(())
-    }
-
-    #[inline]
-    pub fn into_raw(self) -> ffi::b2ShapeCastPairInput {
-        ffi::b2ShapeCastPairInput {
-            proxyA: self.proxy_a.raw(),
-            proxyB: self.proxy_b.raw(),
-            transform: self.transform_b_in_a.into_raw(),
-            translationB: self.translation_b_in_a.into_raw(),
-            maxFraction: self.max_fraction,
-            canEncroach: self.can_encroach,
-        }
-    }
-}
-
-/// Sweep input used by continuous collision algorithms.
-#[doc(alias = "sweep")]
-#[derive(Copy, Clone, Debug)]
+/// Motion for a time-of-impact query. Start and end centers share the query's local frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sweep {
-    pub(crate) local_center: Vec2,
-    pub(crate) c1: Vec2,
-    pub(crate) c2: Vec2,
-    pub(crate) q1: Rot,
-    pub(crate) q2: Rot,
+    pub local_center: Vec2,
+    pub start_center: Vec2,
+    pub end_center: Vec2,
+    pub start_rotation: Rot,
+    pub end_rotation: Rot,
 }
 
 impl Sweep {
-    #[inline]
-    pub fn new<LC: Into<Vec2>, C1: Into<Vec2>, C2: Into<Vec2>>(
-        local_center: LC,
-        c1: C1,
-        c2: C2,
-        q1: Rot,
-        q2: Rot,
-    ) -> Result<Self> {
-        let sweep = Self {
+    #[must_use]
+    pub fn new(
+        local_center: impl Into<Vec2>,
+        start_center: impl Into<Vec2>,
+        end_center: impl Into<Vec2>,
+        start_rotation: Rot,
+        end_rotation: Rot,
+    ) -> Self {
+        Self {
             local_center: local_center.into(),
-            c1: c1.into(),
-            c2: c2.into(),
-            q1,
-            q2,
-        };
-        sweep.validate()?;
-        Ok(sweep)
-    }
-
-    #[inline]
-    /// Construct from a raw Box2D sweep after validating its invariants.
-    pub fn from_raw(raw: ffi::b2Sweep) -> Result<Self> {
-        let sweep = Self {
-            local_center: Vec2::from_raw(raw.localCenter),
-            c1: Vec2::from_raw(raw.c1),
-            c2: Vec2::from_raw(raw.c2),
-            q1: Rot::from_raw(raw.q1)?,
-            q2: Rot::from_raw(raw.q2)?,
-        };
-        sweep.validate()?;
-        Ok(sweep)
-    }
-
-    #[inline]
-    pub const fn local_center(self) -> Vec2 {
-        self.local_center
-    }
-
-    #[inline]
-    pub const fn start_center(self) -> Vec2 {
-        self.c1
-    }
-
-    #[inline]
-    pub const fn end_center(self) -> Vec2 {
-        self.c2
-    }
-
-    #[inline]
-    pub const fn start_rotation(self) -> Rot {
-        self.q1
-    }
-
-    #[inline]
-    pub const fn end_rotation(self) -> Rot {
-        self.q2
-    }
-
-    #[inline]
-    pub fn into_raw(self) -> ffi::b2Sweep {
-        ffi::b2Sweep {
-            localCenter: self.local_center.into_raw(),
-            c1: self.c1.into_raw(),
-            c2: self.c2.into_raw(),
-            q1: self.q1.into_raw(),
-            q2: self.q2.into_raw(),
+            start_center: start_center.into(),
+            end_center: end_center.into(),
+            start_rotation,
+            end_rotation,
         }
     }
 
-    /// Validate this sweep for Box2D continuous-collision algorithms.
-    pub fn validate(&self) -> Result<()> {
-        check_collision_vec2_valid("Sweep::validate", "local_center", self.local_center)?;
-        check_collision_vec2_valid("Sweep::validate", "c1", self.c1)?;
-        check_collision_vec2_valid("Sweep::validate", "c2", self.c2)?;
-        check_collision_rot_valid("Sweep::validate", "q1", self.q1)?;
-        check_collision_rot_valid("Sweep::validate", "q2", self.q2)?;
-        Ok(())
+    /// Evaluate the shape transform at a fraction of the sweep.
+    #[must_use]
+    pub fn transform_at(self, fraction: f32) -> Transform {
+        assert!(
+            fraction.is_finite() && self.is_valid(),
+            "invalid sweep or fraction"
+        );
+        unsafe { ffi::b2GetSweepTransform(&self.into_raw(), fraction) }.into()
     }
 
-    /// Evaluate the sweep transform at `time` in the `[0, 1]` interval.
-    ///
-    /// The complete sweep and time are validated before foundation activity is leased and before
-    /// Box2D is called.
-    #[inline]
-    pub fn transform_at(self, time: f32) -> Result<Transform> {
-        self.validate()?;
-        check_collision_unit_interval_scalar("Sweep::transform_at", "time", time)?;
-        let _lease = transient_native_lease()?;
-        let raw = self.into_raw();
-        Transform::from_raw(unsafe { ffi::b2GetSweepTransform(&raw, time) }).map_err(|_| {
-            Error::InvalidNativeOutput {
-                operation: "Sweep::transform_at",
-                output: "transform",
-                constraint: "a finite rigid transform",
-            }
-        })
+    fn is_valid(self) -> bool {
+        self.local_center.is_finite()
+            && self.start_center.is_finite()
+            && self.end_center.is_finite()
+            && self.start_rotation.is_valid()
+            && self.end_rotation.is_valid()
+    }
+
+    fn into_raw(self) -> ffi::b2Sweep {
+        ffi::b2Sweep {
+            localCenter: self.local_center.into(),
+            c1: self.start_center.into(),
+            c2: self.end_center.into(),
+            q1: self.start_rotation.into(),
+            q2: self.end_rotation.into(),
+        }
     }
 }
 
-/// Input for [`time_of_impact`].
-#[doc(alias = "toi_input")]
+/// Two moving proxies for a time-of-impact query.
 #[derive(Copy, Clone, Debug)]
 pub struct ToiInput {
-    pub(crate) proxy_a: ShapeProxy,
-    pub(crate) proxy_b: ShapeProxy,
-    pub(crate) sweep_a: Sweep,
-    pub(crate) sweep_b: Sweep,
-    pub(crate) max_fraction: f32,
+    pub proxy_a: ShapeProxy,
+    pub proxy_b: ShapeProxy,
+    pub sweep_a: Sweep,
+    pub sweep_b: Sweep,
+    pub max_fraction: f32,
 }
 
 impl ToiInput {
-    /// Build TOI input with `max_fraction = 1.0`.
-    #[inline]
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         proxy_a: ShapeProxy,
         proxy_b: ShapeProxy,
         sweep_a: Sweep,
         sweep_b: Sweep,
-    ) -> Result<Self> {
-        let input = Self {
+    ) -> Self {
+        Self {
             proxy_a,
             proxy_b,
             sweep_a,
             sweep_b,
             max_fraction: 1.0,
-        };
-        input.validate()?;
-        Ok(input)
+        }
     }
 
-    /// Limit the sweep interval to `[0, max_fraction]`.
-    #[inline]
-    pub fn with_max_fraction(mut self, max_fraction: f32) -> Result<Self> {
-        check_collision_unit_interval_scalar(
-            "ToiInput::with_max_fraction",
-            "max_fraction",
-            max_fraction,
-        )?;
+    #[must_use]
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
-        Ok(self)
-    }
-
-    #[inline]
-    pub const fn proxy_a(self) -> ShapeProxy {
-        self.proxy_a
-    }
-
-    #[inline]
-    pub const fn proxy_b(self) -> ShapeProxy {
-        self.proxy_b
-    }
-
-    #[inline]
-    pub const fn sweep_a(self) -> Sweep {
-        self.sweep_a
-    }
-
-    #[inline]
-    pub const fn sweep_b(self) -> Sweep {
-        self.sweep_b
-    }
-
-    #[inline]
-    pub const fn max_fraction(self) -> f32 {
-        self.max_fraction
-    }
-
-    /// Validate this input before crossing the Box2D FFI boundary.
-    pub fn validate(&self) -> Result<()> {
-        self.proxy_a.validate()?;
-        self.proxy_b.validate()?;
-        self.sweep_a.validate()?;
-        self.sweep_b.validate()?;
-        check_collision_unit_interval_scalar(
-            "ToiInput::validate",
-            "max_fraction",
-            self.max_fraction,
-        )?;
-        Ok(())
-    }
-
-    #[inline]
-    pub fn into_raw(self) -> ffi::b2TOIInput {
-        ffi::b2TOIInput {
-            proxyA: self.proxy_a.raw(),
-            proxyB: self.proxy_b.raw(),
-            sweepA: self.sweep_a.into_raw(),
-            sweepB: self.sweep_b.into_raw(),
-            maxFraction: self.max_fraction,
-        }
+        self
     }
 }
 
-/// Result state from [`time_of_impact`].
-#[doc(alias = "toi_state")]
-#[repr(u32)]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+/// Outcome of the time-of-impact solver.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ToiState {
-    Unknown = ffi::b2TOIState_b2_toiStateUnknown,
-    Failed = ffi::b2TOIState_b2_toiStateFailed,
-    Overlapped = ffi::b2TOIState_b2_toiStateOverlapped,
-    Hit = ffi::b2TOIState_b2_toiStateHit,
-    Separated = ffi::b2TOIState_b2_toiStateSeparated,
+    #[default]
+    Unknown,
+    Failed,
+    Overlapped,
+    Hit,
+    Separated,
 }
 
-impl ToiState {
-    #[inline]
-    pub const fn from_raw(raw: ffi::b2TOIState) -> Option<Self> {
-        match raw {
-            ffi::b2TOIState_b2_toiStateUnknown => Some(Self::Unknown),
-            ffi::b2TOIState_b2_toiStateFailed => Some(Self::Failed),
-            ffi::b2TOIState_b2_toiStateOverlapped => Some(Self::Overlapped),
-            ffi::b2TOIState_b2_toiStateHit => Some(Self::Hit),
-            ffi::b2TOIState_b2_toiStateSeparated => Some(Self::Separated),
-            _ => None,
-        }
-    }
-}
-
-/// Output from [`time_of_impact`].
-#[doc(alias = "toi_output")]
-#[derive(Copy, Clone, Debug)]
+/// Time of impact, with hit geometry in the common frame of the sweeps.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ToiOutput {
     pub state: ToiState,
     pub point: Vec2,
@@ -1394,736 +798,311 @@ pub struct ToiOutput {
     pub fraction: f32,
 }
 
-impl ToiOutput {
-    #[inline]
-    pub fn from_raw(raw: ffi::b2TOIOutput) -> Result<Self> {
-        let output = Self {
-            state: ToiState::from_raw(raw.state).ok_or_else(|| {
-                Error::invalid_argument("ToiOutput::from_raw", "state", "a known Box2D TOI state")
-            })?,
-            point: Vec2::from_raw(raw.point),
-            normal: Vec2::from_raw(raw.normal),
-            fraction: raw.fraction,
-        };
-        output.validate_for("ToiOutput::from_raw")?;
-        Ok(output)
-    }
-
-    fn from_native(operation: &'static str, raw: ffi::b2TOIOutput) -> Result<Self> {
-        let state = ToiState::from_raw(raw.state).ok_or(Error::InvalidNativeOutput {
-            operation,
-            output: "toi_output.state",
-            constraint: "a known Box2D TOI state",
-        })?;
-        let output = Self {
-            state,
-            point: Vec2::from_raw(raw.point),
-            normal: Vec2::from_raw(raw.normal),
-            fraction: raw.fraction,
-        };
-        output
-            .validate_for(operation)
-            .map_err(|_| Error::InvalidNativeOutput {
-                operation,
-                output: "toi_output",
-                constraint: "finite hit data and a unit-interval fraction",
-            })?;
-        Ok(output)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.validate_for("ToiOutput::validate")
-    }
-
-    fn validate_for(&self, operation: &'static str) -> Result<()> {
-        check_collision_vec2_valid(operation, "point", self.point)?;
-        check_collision_vec2_valid(operation, "normal", self.normal)?;
-        check_collision_unit_interval_scalar(operation, "fraction", self.fraction)?;
-        if self.state == ToiState::Hit && !collision_unit_vector_is_valid(self.normal) {
-            return Err(Error::invalid_argument(
-                operation,
-                "normal",
-                "a finite unit vector for a TOI hit",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Compute the closest points between two line segments.
-pub fn segment_distance<P1, Q1, P2, Q2>(
-    p1: P1,
-    q1: Q1,
-    p2: P2,
-    q2: Q2,
-) -> Result<SegmentDistanceResult>
-where
-    P1: Into<Vec2>,
-    Q1: Into<Vec2>,
-    P2: Into<Vec2>,
-    Q2: Into<Vec2>,
-{
-    let p1 = p1.into();
-    let q1 = q1.into();
-    let p2 = p2.into();
-    let q2 = q2.into();
-    check_collision_vec2_valid("segment_distance", "p1", p1)?;
-    check_collision_vec2_valid("segment_distance", "q1", q1)?;
-    check_collision_vec2_valid("segment_distance", "p2", p2)?;
-    check_collision_vec2_valid("segment_distance", "q2", q2)?;
-    let _lease = transient_native_lease()?;
-    SegmentDistanceResult::from_native("segment_distance", unsafe {
-        ffi::b2SegmentDistance(p1.into_raw(), q1.into_raw(), p2.into_raw(), q2.into_raw())
-    })
-}
-
-/// Compute the closest distance between two shape proxies.
-pub fn shape_distance(input: DistanceInput, cache: &mut SimplexCache) -> Result<DistanceOutput> {
-    input.validate()?;
-    let proxy_a_count = input.proxy_a.count();
-    let proxy_b_count = input.proxy_b.count();
-    cache.validate_for("shape_distance", proxy_a_count, proxy_b_count)?;
-    let raw_input = input.into_raw();
-    let mut staged_cache = *cache;
-    let _lease = transient_native_lease()?;
-    let output = DistanceOutput::from_native("shape_distance", unsafe {
-        ffi::b2ShapeDistance(&raw_input, staged_cache.raw_mut(), core::ptr::null_mut(), 0)
-    })?;
-    if output.simplex_count != 0 {
-        return Err(Error::InvalidNativeOutput {
-            operation: "shape_distance",
-            output: "distance_output.simplex_count",
-            constraint: "zero when no simplex output buffer was supplied",
-        });
-    }
-    commit_native_simplex_cache(
-        Some(cache),
-        staged_cache,
-        "shape_distance",
-        proxy_a_count,
-        proxy_b_count,
-    )?;
-    Ok(output)
-}
-
-/// Cast shape B against shape A.
-///
-/// The hit point and normal are returned in shape A's local frame.
-pub fn shape_cast(input: ShapeCastPairInput) -> Result<CastOutput> {
-    input.validate()?;
-    let raw_input = input.into_raw();
-    let _lease = transient_native_lease()?;
-    CastOutput::from_native("shape_cast", unsafe { ffi::b2ShapeCast(&raw_input) })
-}
-
-/// Compute the time of impact between two moving shape proxies.
-pub fn time_of_impact(input: ToiInput) -> Result<ToiOutput> {
-    input.validate()?;
-    let raw_input = input.into_raw();
-    let _lease = transient_native_lease()?;
-    ToiOutput::from_native("time_of_impact", unsafe { ffi::b2TimeOfImpact(&raw_input) })
-}
-
-/// Compute the contact manifold between two circles.
-///
-/// `transform_b_in_a` maps shape B's local coordinates into shape A's local frame.
-/// The returned manifold is expressed in shape A's frame.
-#[doc(alias = "b2CollideCircles")]
-pub fn collide_circles(
-    circle_a: Circle,
-    circle_b: Circle,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    circle_a.validate()?;
-    circle_b.validate()?;
-    check_collision_transform_valid("collide_circles", transform_b_in_a)?;
-    let raw_a = circle_a.into_raw();
-    let raw_b = circle_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_circles", unsafe {
-        ffi::b2CollideCircles(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a capsule and a circle.
-///
-/// `transform_b_in_a` maps the circle into the capsule's local frame. The returned
-/// manifold is expressed in the capsule's frame.
-#[doc(alias = "b2CollideCapsuleAndCircle")]
-pub fn collide_capsule_and_circle(
-    capsule_a: Capsule,
-    circle_b: Circle,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    capsule_a.validate()?;
-    circle_b.validate()?;
-    check_collision_transform_valid("collide_capsule_and_circle", transform_b_in_a)?;
-    let raw_a = capsule_a.into_raw();
-    let raw_b = circle_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_capsule_and_circle", unsafe {
-        ffi::b2CollideCapsuleAndCircle(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a segment and a circle.
-///
-/// `transform_b_in_a` maps the circle into the segment's local frame. The returned
-/// manifold is expressed in the segment's frame.
-#[doc(alias = "b2CollideSegmentAndCircle")]
-pub fn collide_segment_and_circle(
-    segment_a: Segment,
-    circle_b: Circle,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    segment_a.validate()?;
-    circle_b.validate()?;
-    check_collision_transform_valid("collide_segment_and_circle", transform_b_in_a)?;
-    let raw_a = segment_a.into_raw();
-    let raw_b = circle_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_segment_and_circle", unsafe {
-        ffi::b2CollideSegmentAndCircle(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a polygon and a circle.
-///
-/// `transform_b_in_a` maps the circle into the polygon's local frame. The returned
-/// manifold is expressed in the polygon's frame.
-#[doc(alias = "b2CollidePolygonAndCircle")]
-pub fn collide_polygon_and_circle(
-    polygon_a: Polygon,
-    circle_b: Circle,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    polygon_a.validate()?;
-    circle_b.validate()?;
-    check_collision_transform_valid("collide_polygon_and_circle", transform_b_in_a)?;
-    let raw_a = polygon_a.into_raw();
-    let raw_b = circle_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_polygon_and_circle", unsafe {
-        ffi::b2CollidePolygonAndCircle(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between two capsules.
-///
-/// `transform_b_in_a` maps capsule B into capsule A's local frame. The returned
-/// manifold is expressed in capsule A's frame.
-#[doc(alias = "b2CollideCapsules")]
-pub fn collide_capsules(
-    capsule_a: Capsule,
-    capsule_b: Capsule,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    capsule_a.validate()?;
-    capsule_b.validate()?;
-    check_collision_transform_valid("collide_capsules", transform_b_in_a)?;
-    let raw_a = capsule_a.into_raw();
-    let raw_b = capsule_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_capsules", unsafe {
-        ffi::b2CollideCapsules(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a segment and a capsule.
-///
-/// `transform_b_in_a` maps the capsule into the segment's local frame. The returned
-/// manifold is expressed in the segment's frame.
-#[doc(alias = "b2CollideSegmentAndCapsule")]
-pub fn collide_segment_and_capsule(
-    segment_a: Segment,
-    capsule_b: Capsule,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    segment_a.validate()?;
-    capsule_b.validate()?;
-    check_collision_transform_valid("collide_segment_and_capsule", transform_b_in_a)?;
-    let raw_a = segment_a.into_raw();
-    let raw_b = capsule_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_segment_and_capsule", unsafe {
-        ffi::b2CollideSegmentAndCapsule(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a polygon and a capsule.
-///
-/// `transform_b_in_a` maps the capsule into the polygon's local frame. The returned
-/// manifold is expressed in the polygon's frame.
-#[doc(alias = "b2CollidePolygonAndCapsule")]
-pub fn collide_polygon_and_capsule(
-    polygon_a: Polygon,
-    capsule_b: Capsule,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    polygon_a.validate()?;
-    capsule_b.validate()?;
-    check_collision_transform_valid("collide_polygon_and_capsule", transform_b_in_a)?;
-    let raw_a = polygon_a.into_raw();
-    let raw_b = capsule_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_polygon_and_capsule", unsafe {
-        ffi::b2CollidePolygonAndCapsule(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between two polygons.
-///
-/// `transform_b_in_a` maps polygon B into polygon A's local frame. The returned
-/// manifold is expressed in polygon A's frame.
-#[doc(alias = "b2CollidePolygons")]
-pub fn collide_polygons(
-    polygon_a: Polygon,
-    polygon_b: Polygon,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    polygon_a.validate()?;
-    polygon_b.validate()?;
-    check_collision_transform_valid("collide_polygons", transform_b_in_a)?;
-    let raw_a = polygon_a.into_raw();
-    let raw_b = polygon_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_polygons", unsafe {
-        ffi::b2CollidePolygons(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a segment and a polygon.
-///
-/// `transform_b_in_a` maps the polygon into the segment's local frame. The returned
-/// manifold is expressed in the segment's frame.
-#[doc(alias = "b2CollideSegmentAndPolygon")]
-pub fn collide_segment_and_polygon(
-    segment_a: Segment,
-    polygon_b: Polygon,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    segment_a.validate()?;
-    polygon_b.validate()?;
-    check_collision_transform_valid("collide_segment_and_polygon", transform_b_in_a)?;
-    let raw_a = segment_a.into_raw();
-    let raw_b = polygon_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_segment_and_polygon", unsafe {
-        ffi::b2CollideSegmentAndPolygon(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a chain segment and a circle.
-///
-/// `transform_b_in_a` maps the circle into the chain segment's local frame. The
-/// returned manifold is expressed in the chain segment's frame.
-#[doc(alias = "b2CollideChainSegmentAndCircle")]
-pub fn collide_chain_segment_and_circle(
-    segment_a: ChainSegment,
-    circle_b: Circle,
-    transform_b_in_a: Transform,
-) -> Result<LocalManifold> {
-    segment_a.validate()?;
-    circle_b.validate()?;
-    check_collision_transform_valid("collide_chain_segment_and_circle", transform_b_in_a)?;
-    let raw_a = segment_a.into_raw();
-    let raw_b = circle_b.into_raw();
-    let _lease = transient_native_lease()?;
-    LocalManifold::from_native("collide_chain_segment_and_circle", unsafe {
-        ffi::b2CollideChainSegmentAndCircle(&raw_a, &raw_b, transform_b_in_a.into_raw())
-    })
-}
-
-/// Compute the contact manifold between a chain segment and a capsule.
-///
-/// `transform_b_in_a` maps the capsule into the chain segment's local frame. The
-/// returned manifold is expressed in the chain segment's frame.
-///
-/// Provide `cache` when repeatedly colliding against nearby rounded shapes to
-/// warm-start the internal edge solver.
-#[doc(alias = "b2CollideChainSegmentAndCapsule")]
-pub fn collide_chain_segment_and_capsule(
-    segment_a: ChainSegment,
-    capsule_b: Capsule,
-    transform_b_in_a: Transform,
-    cache: Option<&mut SimplexCache>,
-) -> Result<LocalManifold> {
-    segment_a.validate()?;
-    capsule_b.validate()?;
-    check_collision_transform_valid("collide_chain_segment_and_capsule", transform_b_in_a)?;
-    let raw_a = segment_a.into_raw();
-    let raw_b = capsule_b.into_raw();
-    let mut staged_cache = cache.as_deref().copied().unwrap_or_default();
-    staged_cache.validate_for("collide_chain_segment_and_capsule", 2, 2)?;
-    let _lease = transient_native_lease()?;
-    let manifold = LocalManifold::from_native("collide_chain_segment_and_capsule", unsafe {
-        ffi::b2CollideChainSegmentAndCapsule(
-            &raw_a,
-            &raw_b,
-            transform_b_in_a.into_raw(),
-            staged_cache.raw_mut(),
-        )
-    })?;
-    commit_native_simplex_cache(
-        cache,
-        staged_cache,
-        "collide_chain_segment_and_capsule",
-        2,
-        2,
-    )?;
-    Ok(manifold)
-}
-
-/// Compute the contact manifold between a chain segment and a polygon.
-///
-/// `transform_b_in_a` maps the polygon into the chain segment's local frame. The
-/// returned manifold is expressed in the chain segment's frame.
-///
-/// Provide `cache` when repeatedly colliding against nearby rounded polygons to
-/// warm-start the internal edge solver.
-#[doc(alias = "b2CollideChainSegmentAndPolygon")]
-pub fn collide_chain_segment_and_polygon(
-    segment_a: ChainSegment,
-    polygon_b: Polygon,
-    transform_b_in_a: Transform,
-    cache: Option<&mut SimplexCache>,
-) -> Result<LocalManifold> {
-    segment_a.validate()?;
-    polygon_b.validate()?;
-    check_collision_transform_valid("collide_chain_segment_and_polygon", transform_b_in_a)?;
-    let raw_a = segment_a.into_raw();
-    let raw_b = polygon_b.into_raw();
-    let proxy_b_count = usize::try_from(raw_b.count).map_err(|_| {
-        Error::invalid_argument(
-            "collide_chain_segment_and_polygon",
-            "polygon_b",
-            "a polygon with a representable point count",
-        )
-    })?;
-    let mut staged_cache = cache.as_deref().copied().unwrap_or_default();
-    staged_cache.validate_for("collide_chain_segment_and_polygon", 2, proxy_b_count)?;
-    let _lease = transient_native_lease()?;
-    let manifold = LocalManifold::from_native("collide_chain_segment_and_polygon", unsafe {
-        ffi::b2CollideChainSegmentAndPolygon(
-            &raw_a,
-            &raw_b,
-            transform_b_in_a.into_raw(),
-            staged_cache.raw_mut(),
-        )
-    })?;
-    commit_native_simplex_cache(
-        cache,
-        staged_cache,
-        "collide_chain_segment_and_polygon",
-        2,
-        proxy_b_count,
-    )?;
-    Ok(manifold)
-}
-
-impl Aabb {
-    /// Check whether this AABB is valid for Box2D queries.
-    #[inline]
-    pub fn is_valid(self) -> bool {
-        let width = self.upper.x - self.lower.x;
-        let height = self.upper.y - self.lower.y;
-        width >= 0.0 && height >= 0.0 && self.lower.is_valid() && self.upper.is_valid()
-    }
-
-    /// Validate this AABB for collision queries.
-    #[inline]
-    pub fn validate(self) -> Result<()> {
-        if self.is_valid() {
-            Ok(())
-        } else {
-            Err(Error::invalid_argument(
-                "Aabb::validate",
-                "self",
-                "finite ordered lower and upper bounds",
-            ))
-        }
-    }
-
-    /// Ray cast against this AABB using Box2D-style `origin + translation`.
-    ///
-    /// Initial overlap returns a hit with zero fraction, zero normal, and `point = origin`.
-    pub fn ray_cast<VO: Into<Vec2>, VT: Into<Vec2>>(
-        self,
-        origin: VO,
-        translation: VT,
-    ) -> Result<CastOutput> {
-        let origin = origin.into();
-        let translation = translation.into();
-        self.validate()?;
-        check_collision_vec2_valid("Aabb::ray_cast", "origin", origin)?;
-        check_collision_vec2_valid("Aabb::ray_cast", "translation", translation)?;
-        Ok(self.ray_cast_validated(origin, translation))
-    }
-
-    fn ray_cast_validated(self, origin: Vec2, translation: Vec2) -> CastOutput {
-        let mut axis_state = RayCastAxisState {
-            tmin: 0.0,
-            tmax: 1.0,
-            normal: Vec2::ZERO,
-        };
-
-        if !ray_cast_axis(
-            RayCastAxisInput {
-                origin: origin.x,
-                translation: translation.x,
-                lower: self.lower.x,
-                upper: self.upper.x,
-                enter_normal: Vec2::new(-1.0, 0.0),
-                exit_normal: Vec2::new(1.0, 0.0),
-            },
-            &mut axis_state,
-        ) {
-            return CastOutput::MISS;
-        }
-
-        if !ray_cast_axis(
-            RayCastAxisInput {
-                origin: origin.y,
-                translation: translation.y,
-                lower: self.lower.y,
-                upper: self.upper.y,
-                enter_normal: Vec2::new(0.0, -1.0),
-                exit_normal: Vec2::new(0.0, 1.0),
-            },
-            &mut axis_state,
-        ) {
-            return CastOutput::MISS;
-        }
-
-        if !(0.0..=1.0).contains(&axis_state.tmin) {
-            return CastOutput::MISS;
-        }
-
-        CastOutput {
-            normal: axis_state.normal,
-            point: Vec2::new(
-                origin.x + axis_state.tmin * translation.x,
-                origin.y + axis_state.tmin * translation.y,
-            ),
-            fraction: axis_state.tmin,
-            iterations: 0,
-            hit: true,
-        }
+/// Compute the upper bound on the fraction of the sweeps before the shapes penetrate.
+#[must_use]
+pub fn time_of_impact(input: ToiInput) -> ToiOutput {
+    ensure_runtime_initialized();
+    assert!(
+        input.sweep_a.is_valid() && input.sweep_b.is_valid() && valid_fraction(input.max_fraction),
+        "invalid time-of-impact input"
+    );
+    let raw = ffi::b2TOIInput {
+        proxyA: *raw_proxy(&input.proxy_a),
+        proxyB: *raw_proxy(&input.proxy_b),
+        sweepA: input.sweep_a.into_raw(),
+        sweepB: input.sweep_b.into_raw(),
+        maxFraction: input.max_fraction,
+    };
+    let result = unsafe { ffi::b2ComputeTimeOfImpact(&raw) };
+    let state = match result.state {
+        ffi::b2TOIState_b2_toiStateFailed => ToiState::Failed,
+        ffi::b2TOIState_b2_toiStateOverlapped => ToiState::Overlapped,
+        ffi::b2TOIState_b2_toiStateHit => ToiState::Hit,
+        ffi::b2TOIState_b2_toiStateSeparated => ToiState::Separated,
+        _ => ToiState::Unknown,
+    };
+    ToiOutput {
+        state,
+        point: result.point.into(),
+        normal: result.normal.into(),
+        fraction: result.fraction,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::catch_unwind;
 
     #[test]
-    fn shape_proxy_owns_point_validation_and_storage_invariants() {
-        let maximum =
-            ShapeProxy::new((0..MAX_SHAPE_PROXY_POINTS).map(|_| [0.0_f32, 0.0]), 0.25).unwrap();
-        assert_eq!(maximum.count(), MAX_SHAPE_PROXY_POINTS);
-
-        assert_eq!(
-            ShapeProxy::new((0..=MAX_SHAPE_PROXY_POINTS).map(|_| [0.0_f32, 0.0]), 0.25,)
-                .unwrap_err(),
-            Error::invalid_argument(
-                "ShapeProxy::new",
-                "points",
-                "no more than Box2D's maximum shape-proxy point count",
-            )
-        );
-
-        let raw = ShapeProxy::new([[1.0_f32, 2.0]], 0.25).unwrap().into_raw();
-        assert_eq!(raw.count, 1);
-        assert_eq!(raw.radius, 0.25);
-        assert_eq!(raw.points[0].x, 1.0);
-        assert_eq!(raw.points[0].y, 2.0);
-        assert!(
-            raw.points[1..]
-                .iter()
-                .all(|point| point.x == 0.0 && point.y == 0.0)
-        );
-
-        assert_eq!(
-            ShapeProxy::offset_from_points(
-                [[f32::MAX, 0.0]],
-                0.0,
-                Transform::from_pos_angle([f32::MAX, 0.0], 0.0).unwrap(),
-            )
-            .unwrap_err(),
-            Error::invalid_argument(
-                "ShapeProxy::offset_from_points",
-                "points/transform",
-                "a transform whose proxy points remain finite",
-            )
-        );
-    }
-
-    #[test]
-    fn invalid_native_simplex_cache_is_not_published() {
-        let original = SimplexCache {
-            raw: ffi::b2SimplexCache {
-                count: 1,
-                indexA: [0, 0, 0],
-                indexB: [0, 0, 0],
-            },
-        };
-
-        for staged in [
-            SimplexCache {
-                raw: ffi::b2SimplexCache {
-                    count: 4,
-                    indexA: [0, 0, 0],
-                    indexB: [0, 0, 0],
-                },
-            },
-            SimplexCache {
-                raw: ffi::b2SimplexCache {
-                    count: 1,
-                    indexA: [2, 0, 0],
-                    indexB: [0, 0, 0],
-                },
-            },
+    fn collision_inputs_reject_invalid_geometry_and_transforms() {
+        let circle = Circle::unit(1.0);
+        let capsule = Capsule::new(Vec2::ZERO, Vec2::Y, 0.5);
+        let degenerate_capsule = Capsule::new(Vec2::ZERO, Vec2::ZERO, 0.5);
+        let degenerate_segment = Segment::new(Vec2::ZERO, Vec2::ZERO);
+        let chain = ChainSegment::new([f32::NAN, 0.0], Vec2::X, -Vec2::X, Vec2::ZERO);
+        let polygon = Polygon::square(1.0);
+        let transform = Transform::IDENTITY;
+        for result in [
+            catch_unwind(|| collide_circles(&circle, &Circle::unit(-1.0), transform)),
+            catch_unwind(|| {
+                collide_circles(
+                    &circle,
+                    &circle,
+                    Transform::new([f32::NAN, 0.0], Rot::IDENTITY),
+                )
+            }),
+            catch_unwind(|| collide_capsules(&capsule, &degenerate_capsule, transform)),
+            catch_unwind(|| collide_polygon_and_capsule(&polygon, &degenerate_capsule, transform)),
+            catch_unwind(|| collide_segment_and_capsule(&degenerate_segment, &capsule, transform)),
+            catch_unwind(|| collide_segment_and_polygon(&degenerate_segment, &polygon, transform)),
+            catch_unwind(|| collide_chain_segment_and_circle(&chain, &circle, transform)),
         ] {
-            let mut target = original;
-            assert_eq!(
-                commit_native_simplex_cache(Some(&mut target), staged, "test_query", 2, 2),
-                Err(Error::InvalidNativeOutput {
-                    operation: "test_query",
-                    output: "simplex_cache",
-                    constraint: "at most three in-range proxy point indices",
-                })
-            );
-            assert_eq!(target.raw.count, original.raw.count);
-            assert_eq!(target.raw.indexA, original.raw.indexA);
-            assert_eq!(target.raw.indexB, original.raw.indexB);
+            assert!(result.is_err());
         }
     }
 
     #[test]
-    fn aabb_validation_matches_upstream_finite_and_ordering_rules() {
+    fn casts_and_sweeps_reject_invalid_motion() {
+        let circle = Circle::unit(1.0);
+        let proxy = ShapeProxy::from_circle(&circle);
+        let transform = Transform::new(Vec2::ZERO, Rot { c: 0.0, s: 0.0 });
+        let shape = ShapeCastInput::new(proxy, Vec2::X);
+        let pair = ShapeCastPairInput::new(proxy, proxy, Transform::IDENTITY, Vec2::X);
+        assert!(catch_unwind(|| cast_shape_circle(&circle, shape.max_fraction(-1.0))).is_err());
         assert!(
-            Aabb::new([0.0_f32, 0.0], [0.0_f32, 0.0])
-                .unwrap()
-                .is_valid()
+            catch_unwind(|| cast_shape_circle(
+                &circle,
+                ShapeCastInput::new(proxy, [f32::INFINITY, 0.0])
+            ))
+            .is_err()
+        );
+        assert!(catch_unwind(|| cast_shape(pair.max_fraction(f32::NAN))).is_err());
+        assert!(
+            catch_unwind(|| cast_shape(ShapeCastPairInput::new(proxy, proxy, transform, Vec2::X)))
+                .is_err()
         );
         assert!(
-            Aabb::new([f32::MIN, f32::MIN], [f32::MAX, f32::MAX])
-                .unwrap()
-                .is_valid()
+            catch_unwind(|| shape_distance(
+                DistanceInput::new(proxy, proxy, transform),
+                &mut SimplexCache::new()
+            ))
+            .is_err()
         );
 
-        for invalid in [
-            Aabb::new([1.0_f32, 0.0], [0.0_f32, 1.0]),
-            Aabb::new([0.0_f32, 1.0], [1.0_f32, 0.0]),
-            Aabb::new([f32::NAN, 0.0], [1.0_f32, 1.0]),
-            Aabb::new([0.0_f32, 0.0], [f32::INFINITY, 1.0]),
-            Aabb::new([f32::NEG_INFINITY, 0.0], [1.0_f32, 1.0]),
-        ] {
-            assert!(invalid.is_err());
-        }
-    }
-
-    #[test]
-    fn worldless_native_collision_calls_obey_the_callback_gate() {
-        crate::Foundation::initialize_default().unwrap();
-
-        let proxy = ShapeProxy::new([[0.0_f32, 0.0]], 0.0).unwrap();
-        let circle = Circle::new([0.0_f32, 0.0], 0.5).unwrap();
-        let invalid_circle = Circle {
-            center: Vec2::new(f32::NAN, 0.0),
-            radius: 0.5,
-        };
-        let aabb = Aabb::new([-1.0_f32, -1.0], [1.0_f32, 1.0]).unwrap();
-
-        {
-            let _callback_guard = crate::core::callback_state::CallbackGuard::enter();
-            let proxy_input_was_materialized = std::cell::Cell::new(false);
-
-            assert_eq!(
-                segment_distance(
-                    [0.0_f32, 0.0],
-                    [1.0_f32, 0.0],
-                    [0.0_f32, 1.0],
-                    [1.0_f32, 1.0],
-                )
-                .unwrap_err(),
-                Error::InCallback
-            );
-            assert_eq!(
-                collide_circles(circle, circle, Transform::IDENTITY).unwrap_err(),
-                Error::InCallback
-            );
-            assert_eq!(
-                collide_circles(invalid_circle, circle, Transform::IDENTITY).unwrap_err(),
-                Error::invalid_argument(
-                    "Circle::validate",
-                    "circle",
-                    "finite center coordinates and a finite non-negative radius",
-                )
-            );
-            let callback_proxy = ShapeProxy::new(
-                core::iter::once_with(|| {
-                    proxy_input_was_materialized.set(true);
-                    [0.0_f32, 0.0]
-                }),
-                0.0,
-            )
-            .unwrap();
-            assert_eq!(callback_proxy.points(), &[Vec2::ZERO]);
-            assert!(proxy_input_was_materialized.get());
-            assert!(aabb.is_valid());
-            assert!(aabb.ray_cast([-2.0_f32, 0.0], [4.0_f32, 0.0]).unwrap().hit);
-            assert_eq!(
-                segment_distance(
-                    [f32::NAN, 0.0],
-                    [1.0_f32, 0.0],
-                    [0.0_f32, 1.0],
-                    [1.0_f32, 1.0],
-                )
-                .unwrap_err(),
-                Error::invalid_argument("segment_distance", "p1", "a finite vector")
-            );
-        }
-
-        assert!(
-            shape_distance(
-                DistanceInput::new(proxy, proxy, Transform::IDENTITY).unwrap(),
-                &mut SimplexCache::default(),
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn sweep_transform_validation_precedes_foundation_activity() {
-        let valid_sweep = Sweep::new(
-            [0.0_f32, 0.0],
-            [0.0_f32, 0.0],
-            [1.0_f32, 0.0],
+        let sweep = Sweep::default();
+        let bad_center = Sweep::new(
+            [f32::INFINITY, 0.0],
+            Vec2::ZERO,
+            Vec2::ZERO,
             Rot::IDENTITY,
             Rot::IDENTITY,
-        )
-        .unwrap();
-        let invalid_sweep = Sweep {
-            local_center: Vec2::new(f32::NAN, 0.0),
-            c1: Vec2::ZERO,
-            c2: Vec2::new(1.0, 0.0),
-            q1: Rot::IDENTITY,
-            q2: Rot::IDENTITY,
-        };
-        let _callback_guard = crate::core::callback_state::CallbackGuard::enter();
+        );
+        let bad_rotation = Sweep::new(
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Rot::IDENTITY,
+            transform.q,
+        );
+        assert!(catch_unwind(|| sweep.transform_at(f32::NAN)).is_err());
+        assert!(catch_unwind(|| bad_center.transform_at(0.5)).is_err());
+        assert!(
+            catch_unwind(|| time_of_impact(ToiInput::new(proxy, proxy, sweep, bad_rotation)))
+                .is_err()
+        );
+        assert!(
+            catch_unwind(|| time_of_impact(
+                ToiInput::new(proxy, proxy, sweep, sweep).max_fraction(-1.0)
+            ))
+            .is_err()
+        );
+    }
 
-        assert_eq!(
-            invalid_sweep.transform_at(0.5).unwrap_err(),
-            Error::invalid_argument("Sweep::validate", "local_center", "a finite vector",)
+    #[test]
+    fn cast_rays_against_each_geometry() {
+        let circle = Circle::unit(1.0);
+        let capsule = Capsule::new([0.0, -0.5], [0.0, 0.5], 1.0);
+        let polygon = Polygon::square(1.0);
+        let segment = Segment::new([0.0, 1.0], [0.0, -1.0]);
+        let input = RayCastInput::new((-3.0, 0.0), [6.0, 0.0]);
+        for output in [
+            cast_ray_circle(&circle, input),
+            cast_ray_capsule(&capsule, input),
+            cast_ray_polygon(&polygon, input),
+        ] {
+            assert!(output.hit);
+            assert_eq!(output.point, -Vec2::X);
+            assert_eq!(output.normal, -Vec2::X);
+            assert!((output.fraction - 1.0 / 3.0).abs() < 1.0e-6);
+        }
+        let output = cast_ray_segment(&segment, input, true);
+        assert!(output.hit);
+        assert_eq!(output.point, Vec2::ZERO);
+        assert_eq!(output.normal, -Vec2::X);
+        assert_eq!(output.fraction, 0.5);
+        let back = RayCastInput::new([3.0, 0.0], [-6.0, 0.0]);
+        assert!(!cast_ray_segment(&segment, back, true).hit);
+        assert!(cast_ray_segment(&segment, back, false).hit);
+        assert!(!cast_ray_circle(&circle, input.max_fraction(0.25)).hit);
+        let inside = cast_ray_circle(&circle, RayCastInput::new(Vec2::ZERO, [6.0, 0.0]));
+        assert!(inside.hit);
+        assert_eq!(inside.fraction, 0.0);
+        assert_eq!(inside.normal, Vec2::ZERO);
+    }
+
+    #[test]
+    fn cast_shapes_against_each_geometry_and_as_a_pair() {
+        let input = ShapeCastInput::new(
+            ShapeProxy::from_circle(&Circle::new([-3.0, 0.0], 0.5)),
+            [6.0, 0.0],
         );
-        assert_eq!(
-            valid_sweep.transform_at(f32::NAN).unwrap_err(),
-            Error::invalid_argument("Sweep::transform_at", "time", "a finite value in 0.0..=1.0",)
+        let circle = Circle::unit(1.0);
+        let capsule = Capsule::new([0.0, -0.5], [0.0, 0.5], 1.0);
+        let polygon = Polygon::square(1.0);
+        let pair = ShapeCastPairInput::new(
+            ShapeProxy::from_circle(&circle),
+            ShapeProxy::from_circle(&Circle::unit(0.5)),
+            Transform::new([-3.0, 0.0], Rot::IDENTITY),
+            [6.0, 0.0],
         );
-        assert_eq!(
-            valid_sweep.transform_at(0.5).unwrap_err(),
-            Error::InCallback
+        for output in [
+            cast_shape_circle(&circle, input),
+            cast_shape_capsule(&capsule, input),
+            cast_shape_polygon(&polygon, input),
+            cast_shape(pair),
+        ] {
+            assert!(output.hit);
+            assert!((output.point + Vec2::X).length() < 1.0e-6);
+            assert!((output.normal + Vec2::X).length() < 1.0e-6);
+            assert!((output.fraction - 0.25).abs() < 0.002);
+            assert!(output.iterations > 0);
+        }
+        let segment = Segment::new([0.0, -1.0], [0.0, 1.0]);
+        let output = cast_shape_segment(&segment, input);
+        assert!(output.hit);
+        assert!((output.fraction - 2.5 / 6.0).abs() < 0.002);
+        assert!(!cast_shape(pair.max_fraction(0.2)).hit);
+        let touching = ShapeCastPairInput {
+            transform_b_in_a: Transform::new([-1.495, 0.0], Rot::IDENTITY),
+            ..pair
+        };
+        assert_eq!(cast_shape(touching).fraction, 0.0);
+        let initially_inside = ShapeCastPairInput {
+            transform_b_in_a: Transform::IDENTITY,
+            ..pair
+        };
+        let overlap = cast_shape(initially_inside);
+        assert!(overlap.hit);
+        assert_eq!(overlap.fraction, 0.0);
+        assert_eq!(overlap.normal, Vec2::ZERO);
+        let allowed = cast_shape(touching.can_encroach(true));
+        assert!(allowed.hit && allowed.fraction > 0.0);
+    }
+
+    #[test]
+    fn collide_every_pair_returns_a_manifold_in_frame_a() {
+        let circle = Circle::unit(0.5);
+        let capsule = Capsule::new([-0.25, 0.0], [0.25, 0.0], 0.5);
+        let polygon = Polygon::square(0.5);
+        let segment = Segment::new([1.0, 0.0], [-1.0, 0.0]);
+        let chain = ChainSegment::new([2.0, 0.0], segment.point1, segment.point2, [-2.0, 0.0]);
+        let xf = |y| Transform::new([0.0, y], Rot::IDENTITY);
+        let mut capsule_cache = SimplexCache::new();
+        let mut polygon_cache = SimplexCache::new();
+        for manifold in [
+            collide_circles(&circle, &circle, xf(0.75)),
+            collide_capsule_and_circle(&capsule, &circle, xf(0.75)),
+            collide_segment_and_circle(&segment, &circle, xf(0.25)),
+            collide_polygon_and_circle(&polygon, &circle, xf(0.75)),
+            collide_capsules(&capsule, &capsule, xf(0.75)),
+            collide_segment_and_capsule(&segment, &capsule, xf(0.25)),
+            collide_polygon_and_capsule(&polygon, &capsule, xf(0.75)),
+            collide_polygons(&polygon, &polygon, xf(0.75)),
+            collide_segment_and_polygon(&segment, &polygon, xf(0.25)),
+            collide_chain_segment_and_circle(&chain, &circle, xf(0.25)),
+            collide_chain_segment_and_capsule(&chain, &capsule, xf(0.25), &mut capsule_cache),
+            collide_chain_segment_and_polygon(&chain, &polygon, xf(0.25), &mut polygon_cache),
+        ] {
+            assert!(!manifold.points().is_empty());
+            assert_eq!(manifold.normal, Vec2::Y);
+            assert!(manifold.points().iter().all(|point| {
+                (point.separation + 0.25).abs() < 1.0e-6 && point.point.is_finite()
+            }));
+        }
+        assert!(
+            collide_circles(&circle, &circle, xf(2.0))
+                .points()
+                .is_empty()
         );
+        assert!(
+            collide_chain_segment_and_circle(&chain, &circle, xf(-0.25))
+                .points()
+                .is_empty()
+        );
+        assert!(capsule_cache.count() > 0 && polygon_cache.count() > 0);
+    }
+
+    #[test]
+    fn distances_and_cache_reuse() {
+        let segment = segment_distance([0.0, 0.0], [2.0, 0.0], [1.0, 2.0], [1.0, 4.0]);
+        assert_eq!(segment.closest1, Vec2::X);
+        assert_eq!(segment.closest2, Vec2::new(1.0, 2.0));
+        assert_eq!(segment.fraction1, 0.5);
+        assert_eq!(segment.fraction2, 0.0);
+        assert_eq!(segment.distance_squared, 4.0);
+
+        let circle = ShapeProxy::from_circle(&Circle::unit(1.0));
+        let square = ShapeProxy::from_polygon(&Polygon::square(1.0));
+        let input = DistanceInput::new(circle, square, Transform::new([4.0, 0.25], Rot::IDENTITY));
+        let mut cache = SimplexCache::new();
+        let core = shape_distance(input, &mut cache);
+        assert_eq!(cache.count(), 2);
+        assert!(cache.index_b().iter().any(|&index| index > 0));
+        assert_eq!(core.distance, 3.0);
+        let surface = shape_distance(input.use_radii(true), &mut cache);
+        assert_eq!(surface.point_a, Vec2::X);
+        assert_eq!(surface.point_b, Vec2::new(3.0, 0.0));
+        assert_eq!(surface.distance, 2.0);
+        assert_eq!(surface.normal, Vec2::X);
+
+        let smaller = shape_distance(
+            DistanceInput {
+                proxy_b: circle,
+                ..input
+            },
+            &mut cache,
+        );
+        assert_eq!(smaller.distance, Vec2::new(4.0, 0.25).length());
+        assert_eq!(cache.index_b(), [0]);
+        cache.clear();
+        assert_eq!(cache.count(), 0);
+    }
+
+    #[test]
+    fn time_of_impact_reports_hit_separation_and_initial_overlap() {
+        let proxy = ShapeProxy::from_circle(&Circle::unit(0.5));
+        let sweep_a = Sweep::default();
+        let sweep_b = Sweep::new(
+            Vec2::ZERO,
+            [4.0, 0.0],
+            [-2.0, 0.0],
+            Rot::IDENTITY,
+            Rot::IDENTITY,
+        );
+        assert_eq!(sweep_b.transform_at(0.5).p, Vec2::X);
+        let input = ToiInput::new(proxy, proxy, sweep_a, sweep_b);
+        let hit = time_of_impact(input);
+        assert_eq!(hit.state, ToiState::Hit);
+        assert!((hit.fraction - 0.5).abs() < 0.002);
+        assert!((hit.point.x - 0.5).abs() < 0.01);
+        assert_eq!(hit.normal, Vec2::X);
+
+        let miss = time_of_impact(input.max_fraction(0.25));
+        assert_eq!(miss.state, ToiState::Separated);
+        assert_eq!(miss.fraction, 0.25);
+        let overlap = time_of_impact(ToiInput::new(proxy, proxy, sweep_a, sweep_a));
+        assert_eq!(overlap.state, ToiState::Overlapped);
+        assert_eq!(overlap.fraction, 0.0);
     }
 }

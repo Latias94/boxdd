@@ -4,7 +4,7 @@ use boxdd_abi_probe as probe;
 
 #[test]
 fn c_and_rust_calls_report_the_expected_box2d_version() {
-    const EXPECTED: (i32, i32, i32) = (3, 2, 0);
+    const EXPECTED: (i32, i32, i32) = (3, 3, 0);
 
     assert_eq!(probe::c_version(), EXPECTED);
     assert_eq!(probe::rust_version(), EXPECTED);
@@ -12,21 +12,22 @@ fn c_and_rust_calls_report_the_expected_box2d_version() {
 
 #[test]
 fn every_callback_typedef_crosses_c_and_rust_with_exact_sentinels() {
-    const EXPECTED_CALLBACKS: [&str; 17] = [
-        "b2AllocFcn",
-        "b2AssertFcn",
-        "b2CastResultFcn",
-        "b2CustomFilterFcn",
-        "b2EnqueueTaskCallback",
-        "b2FinishTaskCallback",
-        "b2FreeFcn",
-        "b2FrictionCallback",
-        "b2LogFcn",
-        "b2OverlapResultFcn",
-        "b2PlaneResultFcn",
-        "b2PreSolveFcn",
-        "b2RestitutionCallback",
-        "b2TaskCallback",
+    const EXPECTED_CALLBACKS: [&str; 18] = [
+        "b2AllocCallbackFcn",
+        "b2AssertCallbackFcn",
+        "b2CastResultCallbackFcn",
+        "b2CustomFilterCallbackFcn",
+        "b2EnqueueTaskCallbackFcn",
+        "b2FinishTaskCallbackFcn",
+        "b2FreeCallbackFcn",
+        "b2FrictionCallbackFcn",
+        "b2LogCallbackFcn",
+        "b2OverlapResultCallbackFcn",
+        "b2PlaneResultCallbackFcn",
+        "b2PreContinuousCallbackFcn",
+        "b2PreSolveCallbackFcn",
+        "b2RestitutionCallbackFcn",
+        "b2TaskCallbackFcn",
         "b2TreeBoxCastCallbackFcn",
         "b2TreeQueryCallbackFcn",
         "b2TreeRayCastCallbackFcn",
@@ -50,7 +51,7 @@ fn every_callback_typedef_crosses_c_and_rust_with_exact_sentinels() {
             result.name
         );
         assert!(result.return_matched, "{} sentinel return", result.name);
-        let expected_nested_calls = u32::from(result.name == "b2EnqueueTaskCallback");
+        let expected_nested_calls = u32::from(result.name == "b2EnqueueTaskCallbackFcn");
         assert_eq!(
             result.nested_call_count, expected_nested_calls,
             "{} nested callback count",
@@ -64,9 +65,4 @@ fn linked_library_matches_the_selected_precision_and_rejects_the_opposite_header
     assert_eq!(probe::is_double_precision(), boxdd_sys::IS_DOUBLE_PRECISION);
     assert!(probe::precision_matches());
     assert!(!probe::mixed_precision_matches());
-}
-
-#[test]
-fn tree_node_anonymous_unions_match_the_c_layout() {
-    assert!(probe::tree_node_anonymous_union_layout_matches());
 }

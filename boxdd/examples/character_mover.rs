@@ -1,68 +1,44 @@
+//! Slide a query-driven capsule along a wall and clip its incoming velocity.
+
 use boxdd::prelude::*;
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let foundation = boxdd::Foundation::initialize_default()?;
-    let mut world = foundation.create_world(
-        boxdd::WorldBuilder::from(foundation.world_def())
-            .gravity([0.0, -10.0])
-            .build()?,
-    )?;
+fn main() -> boxdd::Result<()> {
+    let mut world = World::default();
+    let wall = world.create_body(BodyDef::static_body());
+    world.create_polygon_shape(wall, ShapeDef::default(), Polygon::box_(0.25, 4.0))?;
 
-    // Ground + step obstacle
-    let ground = world.create_body(BodyBuilder::from(foundation.body_def()).build()?)?;
-    let _g = world.body(ground)?.create_polygon(
-        &ShapeDef::builder().density(0.0).build()?,
-        &shapes::box_polygon(50.0, 0.5)?,
-    )?;
-    let step = world.create_body(
-        BodyBuilder::from(foundation.body_def())
-            .position([1.0_f32, 0.5])
-            .build()?,
-    )?;
-    let _s = world.body(step)?.create_polygon(
-        &ShapeDef::builder().density(0.0).build()?,
-        &shapes::box_polygon(0.5, 0.5)?,
-    )?;
+    let capsule = Capsule::new([0.0, -0.5], [0.0, 0.5], 0.3);
+    let filter = QueryFilter::all();
+    let mut position = Position::new(-2.0, 0.0);
+    let velocity = Vec2::new(3.0, 1.5);
+    let target = position + velocity; // One second of requested motion for this scene.
+    let mut planes = Vec::with_capacity(4);
+    let mut contacts = Vec::with_capacity(4);
 
-    // Character mover capsule. This starts slightly overlapping the ground so the
-    // plane solver has something to resolve.
-    let c1 = Vec2::new(0.0, 0.7);
-    let c2 = Vec2::new(0.0, 1.5);
-    let radius = 0.25;
-    let desired_move = Vec2::new(2.0, 0.0);
-
-    // Minimal API demo:
-    // 1. cast the mover against future movement
-    // 2. collect current contact planes
-    // 3. solve planes
-    // 4. clip a velocity / movement vector
-    let query = world.query()?;
-    let frac = query.cast_mover(
-        Position::ZERO,
-        c1,
-        c2,
-        radius,
-        desired_move,
-        QueryFilter::default(),
-    )?;
-    let plane_results =
-        query.collide_mover(Position::ZERO, c1, c2, radius, QueryFilter::default())?;
-    let mut planes = Vec::with_capacity(plane_results.len());
-    for result in plane_results {
-        if let Some(plane) = result.into_rigid_collision_plane()? {
-            planes.push(plane);
+    for _ in 0..4 {
+        // Gather planes relative to the current position and constrain the remaining motion.
+        planes.clear();
+        world.collide_mover_into(position, &capsule, filter, &mut contacts);
+        planes.extend(
+            contacts
+                .iter()
+                .map(|(_, contact)| CollisionPlane::rigid(contact.plane)),
+        );
+        let motion = solve_planes(target.relative_to(position), &mut planes).translation;
+        let fraction = world.cast_mover(position, &capsule, motion, filter);
+        let advance = fraction * motion;
+        position += advance;
+        if advance.length_squared() < 1e-6 {
+            break;
         }
     }
-    let solved = solve_planes([0.0_f32, -0.15], &mut planes)?;
-    let clipped = clip_vector(desired_move, &planes)?;
 
-    println!("character mover fraction: {:.3}", frac);
-    println!("collision planes: {}", planes.len());
+    let clipped = clip_vector(velocity, &planes);
+    assert!(position.x < -0.5 && (position.y - target.y).abs() < 0.01);
+    assert!(clipped.x.abs() < 0.001);
     println!(
-        "solve translation: ({:.3}, {:.3})",
-        solved.translation().x,
-        solved.translation().y
+        "Capsule slid to ({:.2}, {:.2}) m with velocity ({:.2}, {:.2}) m/s",
+        position.x, position.y, clipped.x, clipped.y
     );
-    println!("clipped vector: ({:.3}, {:.3})", clipped.x, clipped.y);
     Ok(())
 }

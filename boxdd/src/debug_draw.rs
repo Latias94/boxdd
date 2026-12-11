@@ -1,120 +1,261 @@
-//! Debug Draw bridge to Box2D v3 callbacks.
-//!
-//! Implement the `DebugDraw` trait to receive drawing commands and call `World::debug_draw` each
-//! step with `DebugDrawOptions` to render. Colors use the crate-owned [`HexColor`] type, which
-//! stores Box2D's packed `0xRRGGBB` convention.
-//!
-//! Example
-//! ```no_run
-//! use boxdd::{DebugDraw, DebugDrawOptions, Foundation, HexColor, Vec2, WorldTransform};
-//! struct Printer;
-//! impl DebugDraw for Printer {
-//!     fn draw_polygon(
-//!         &mut self,
-//!         _transform: WorldTransform,
-//!         vertices: &[Vec2],
-//!         color: HexColor,
-//!     ) {
-//!         println!("poly {} color={:#x}", vertices.len(), color.rgb_u32());
-//!     }
-//! }
-//! # let foundation = Foundation::initialize_default().unwrap();
-//! # let def = foundation.world_builder().build().unwrap();
-//! # let mut world = foundation.create_world(def).unwrap();
-//! let mut cmds = Vec::new();
-//! world
-//!     .debug_draw_collect_into(&mut cmds, DebugDrawOptions::default())
-//!     .unwrap();
-//! let mut drawer = Printer;
-//! for cmd in cmds {
-//!     let _ = cmd;
-//! }
-//! ```
-use crate::Aabb;
-use crate::types::{Position, Vec2, WorldTransform};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::world::{World, check_world_available};
-use boxdd_sys::ffi;
-#[cfg(not(target_arch = "wasm32"))]
-use smallvec::SmallVec;
-#[cfg(not(target_arch = "wasm32"))]
-use std::ffi::CStr;
+//! Read-only world debug drawing with precision-aware callbacks.
 
-/// Packed Box2D debug-draw RGB color (`0xRRGGBB`).
-///
-/// Serde rejects integers outside the 24-bit RGB range rather than truncating them.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+use core::cell::Cell;
+use core::ffi::{CStr, c_char, c_void};
+use core::{ptr, slice};
+
+use boxdd_sys::ffi;
+
+use crate::core::callback_guard::{SyncPanicSlot, assert_not_in_callback};
+use crate::core::global::ensure_native_hooks_initialized;
+use crate::{Aabb, Position, Vec2, World, WorldTransform};
+
+/// Packed RGB color in `0xRRGGBB` order.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct HexColor(u32);
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HexColor(pub u32);
 
 impl HexColor {
-    pub(crate) const MAX_RGB_U32: u32 = 0x00ff_ffff;
-
-    pub const BLACK: Self = Self::from_rgb_u32(0x000000);
-    pub const WHITE: Self = Self::from_rgb_u32(0xFFFFFF);
-    pub const RED: Self = Self::from_rgb_u32(0xFF0000);
-    pub const GREEN: Self = Self::from_rgb_u32(0x00FF00);
-    pub const BLUE: Self = Self::from_rgb_u32(0x0000FF);
-    pub const BOX2D_RED: Self = Self::from_rgb_u32(0xDC3132);
-    pub const BOX2D_BLUE: Self = Self::from_rgb_u32(0x30AEBF);
-    pub const BOX2D_GREEN: Self = Self::from_rgb_u32(0x8CC924);
-    pub const BOX2D_YELLOW: Self = Self::from_rgb_u32(0xFFEE8C);
+    pub const BLACK: Self = Self::from_raw(ffi::b2HexColor_b2_colorBlack);
+    pub const WHITE: Self = Self::from_raw(ffi::b2HexColor_b2_colorWhite);
+    pub const RED: Self = Self::from_raw(ffi::b2HexColor_b2_colorRed);
+    pub const GREEN: Self = Self::from_rgb(0, 255, 0);
+    pub const BLUE: Self = Self::from_raw(ffi::b2HexColor_b2_colorBlue);
+    pub const YELLOW: Self = Self::from_raw(ffi::b2HexColor_b2_colorYellow);
+    pub const CYAN: Self = Self::from_raw(ffi::b2HexColor_b2_colorCyan);
+    pub const MAGENTA: Self = Self::from_raw(ffi::b2HexColor_b2_colorMagenta);
+    pub const GRAY: Self = Self::from_raw(ffi::b2HexColor_b2_colorGray);
+    pub const BOX2D_RED: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DRed);
+    pub const BOX2D_GREEN: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DGreen);
+    pub const BOX2D_BLUE: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DBlue);
+    pub const BOX2D_YELLOW: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DYellow);
 
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
+    const fn from_raw(raw: ffi::b2HexColor) -> Self {
+        Self(raw as u32)
+    }
+
+    #[must_use]
     pub const fn from_rgb(red: u8, green: u8, blue: u8) -> Self {
         Self(((red as u32) << 16) | ((green as u32) << 8) | blue as u32)
     }
 
-    #[inline]
-    pub const fn from_rgb_u32(rgb: u32) -> Self {
-        Self(rgb & Self::MAX_RGB_U32)
+    #[must_use]
+    pub const fn to_rgb_u8(self) -> [u8; 3] {
+        [(self.0 >> 16) as u8, (self.0 >> 8) as u8, self.0 as u8]
     }
 
-    #[inline]
-    pub const fn from_raw(raw: ffi::b2HexColor) -> Self {
-        Self::from_rgb_u32(raw)
+    #[must_use]
+    pub fn to_rgb_f32(self) -> [f32; 3] {
+        self.to_rgb_u8().map(|channel| f32::from(channel) / 255.0)
     }
 
-    #[inline]
-    pub const fn rgb_u32(self) -> u32 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn into_raw(self) -> ffi::b2HexColor {
-        self.0
-    }
-
-    #[inline]
-    pub const fn with_alpha(self, alpha: u8) -> u32 {
-        ((alpha as u32) << 24) | self.0
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for HexColor {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let rgb = <u32 as serde::Deserialize>::deserialize(deserializer)?;
-        if rgb > Self::MAX_RGB_U32 {
-            return Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Unsigned(u64::from(rgb)),
-                &"an RGB color in the inclusive range 0x000000..=0xFFFFFF",
-            ));
+    /// Return a Box2D graph color, including the overflow color at index 23.
+    #[must_use]
+    pub fn graph_color(index: usize) -> Option<Self> {
+        if index >= ffi::B2_GRAPH_COLOR_COUNT as usize {
+            return None;
         }
-        Ok(Self::from_rgb_u32(rgb))
+        ensure_native_hooks_initialized();
+        Some(Self::from_raw(unsafe {
+            ffi::b2GetGraphColor(index as i32)
+        }))
     }
 }
 
-const _: () = {
-    assert!(core::mem::size_of::<HexColor>() == core::mem::size_of::<ffi::b2HexColor>());
-    assert!(core::mem::align_of::<HexColor>() == core::mem::align_of::<ffi::b2HexColor>());
-};
+/// Select geometry and diagnostics to draw. Defaults come from Box2D.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DebugDrawOptions {
+    pub drawing_bounds: Aabb,
+    pub use_drawing_bounds: bool,
+    pub force_scale: f32,
+    pub joint_scale: f32,
+    pub draw_shapes: bool,
+    pub draw_chain_normals: bool,
+    pub draw_joints: bool,
+    /// Box2D's extras renderer is unsupported for mover and pogo joints; drawings suppress it
+    /// whenever either tracked joint type is present in the world.
+    pub draw_joint_extras: bool,
+    pub draw_bounds: bool,
+    pub draw_mass: bool,
+    pub draw_body_names: bool,
+    pub draw_contacts: bool,
+    pub draw_anchor_a: bool,
+    pub draw_graph_colors: bool,
+    pub draw_contact_normals: bool,
+    pub draw_contact_features: bool,
+    pub draw_contact_forces: bool,
+    pub draw_friction_forces: bool,
+    pub draw_islands: bool,
+}
 
-#[derive(Clone, Debug)]
+impl Default for DebugDrawOptions {
+    fn default() -> Self {
+        let raw = unsafe { ffi::b2DefaultDebugDraw() };
+        Self {
+            drawing_bounds: raw.drawingBounds.into(),
+            use_drawing_bounds: false,
+            force_scale: raw.forceScale,
+            joint_scale: raw.jointScale,
+            draw_shapes: raw.drawShapes,
+            draw_chain_normals: raw.drawChainNormals,
+            draw_joints: raw.drawJoints,
+            draw_joint_extras: raw.drawJointExtras,
+            draw_bounds: raw.drawBounds,
+            draw_mass: raw.drawMass,
+            draw_body_names: raw.drawBodyNames,
+            draw_contacts: raw.drawContacts,
+            draw_anchor_a: raw.drawAnchorA,
+            draw_graph_colors: raw.drawGraphColors,
+            draw_contact_normals: raw.drawContactNormals,
+            draw_contact_features: raw.drawContactFeatures,
+            draw_contact_forces: raw.drawContactForces,
+            draw_friction_forces: raw.drawFrictionForces,
+            draw_islands: raw.drawIslands,
+        }
+    }
+}
+
+macro_rules! draw_toggles {
+    ($($method:ident => $field:ident),* $(,)?) => {
+        $(
+            #[must_use]
+            pub const fn $method(mut self, enabled: bool) -> Self {
+                self.$field = enabled;
+                self
+            }
+        )*
+    };
+}
+
+impl DebugDrawOptions {
+    draw_toggles! {
+        shapes => draw_shapes,
+        chain_normals => draw_chain_normals,
+        joints => draw_joints,
+        bounds => draw_bounds,
+        mass => draw_mass,
+        body_names => draw_body_names,
+        contacts => draw_contacts,
+        anchor_a => draw_anchor_a,
+        graph_colors => draw_graph_colors,
+        contact_normals => draw_contact_normals,
+        contact_features => draw_contact_features,
+        contact_forces => draw_contact_forces,
+        friction_forces => draw_friction_forces,
+        islands => draw_islands,
+        use_drawing_bounds => use_drawing_bounds,
+    }
+
+    /// Draw additional joint diagnostics. Box2D 3.3 has no extras implementation for mover or
+    /// pogo joints, so a world containing either joint type suppresses all joint extras.
+    #[must_use]
+    pub const fn joint_extras(mut self, flag: bool) -> Self {
+        self.draw_joint_extras = flag;
+        self
+    }
+
+    /// Set and enable the world AABB used to select visible shapes.
+    #[must_use]
+    pub const fn drawing_bounds(mut self, bounds: Aabb) -> Self {
+        self.drawing_bounds = bounds;
+        self.use_drawing_bounds = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn force_scale(mut self, scale: f32) -> Self {
+        self.force_scale = scale;
+        self
+    }
+
+    #[must_use]
+    pub const fn joint_scale(mut self, scale: f32) -> Self {
+        self.joint_scale = scale;
+        self
+    }
+
+    fn apply(self, draw: &mut ffi::b2DebugDraw) {
+        assert!(
+            self.force_scale.is_finite()
+                && self.force_scale >= 0.0
+                && self.joint_scale.is_finite()
+                && self.joint_scale >= 0.0,
+            "debug draw scales must be finite and non-negative"
+        );
+        if self.use_drawing_bounds {
+            assert!(
+                self.drawing_bounds.is_valid(),
+                "invalid debug drawing bounds"
+            );
+            draw.drawingBounds = self.drawing_bounds.into();
+        }
+        draw.forceScale = self.force_scale;
+        draw.jointScale = self.joint_scale;
+        draw.drawShapes = self.draw_shapes;
+        draw.drawChainNormals = self.draw_chain_normals;
+        draw.drawJoints = self.draw_joints;
+        draw.drawJointExtras = self.draw_joint_extras;
+        draw.drawBounds = self.draw_bounds;
+        draw.drawMass = self.draw_mass;
+        draw.drawBodyNames = self.draw_body_names;
+        draw.drawContacts = self.draw_contacts;
+        draw.drawAnchorA = self.draw_anchor_a;
+        draw.drawGraphColors = self.draw_graph_colors;
+        draw.drawContactNormals = self.draw_contact_normals;
+        draw.drawContactFeatures = self.draw_contact_features;
+        draw.drawContactForces = self.draw_contact_forces;
+        draw.drawFrictionForces = self.draw_friction_forces;
+        draw.drawIslands = self.draw_islands;
+    }
+}
+
+/// Synchronous callbacks for rendering Box2D diagnostics. Methods default to no-ops.
+/// Positions and transforms keep world precision. Vertices are local to their transform.
+pub trait DebugDraw {
+    fn draw_polygon(&mut self, _transform: WorldTransform, _vertices: &[Vec2], _color: HexColor) {}
+
+    fn draw_solid_polygon(
+        &mut self,
+        _transform: WorldTransform,
+        _vertices: &[Vec2],
+        _radius: f32,
+        _color: HexColor,
+    ) {
+    }
+
+    fn draw_circle(&mut self, _center: Position, _radius: f32, _color: HexColor) {}
+
+    fn draw_solid_circle(
+        &mut self,
+        _transform: WorldTransform,
+        _center: Vec2,
+        _radius: f32,
+        _color: HexColor,
+    ) {
+    }
+
+    fn draw_solid_capsule(&mut self, _p1: Position, _p2: Position, _radius: f32, _color: HexColor) {
+    }
+
+    fn draw_line(&mut self, _p1: Position, _p2: Position, _color: HexColor) {}
+
+    fn draw_transform(&mut self, _transform: WorldTransform) {}
+
+    fn draw_point(&mut self, _position: Position, _size: f32, _color: HexColor) {}
+
+    fn draw_string(&mut self, _position: Position, _text: &str, _color: HexColor) {}
+
+    /// Draw an AABB in Box2D's `f32` broad-phase coordinates.
+    fn draw_bounds(&mut self, _bounds: Aabb, _color: HexColor) {}
+}
+
+/// Owned drawing command emitted by [`DebugDrawRecorder`].
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DebugDrawCmd {
     Polygon {
         transform: WorldTransform,
@@ -144,20 +285,20 @@ pub enum DebugDrawCmd {
         radius: f32,
         color: HexColor,
     },
-    Segment {
+    Line {
         p1: Position,
         p2: Position,
         color: HexColor,
     },
     Transform(WorldTransform),
     Point {
-        p: Position,
+        position: Position,
         size: f32,
         color: HexColor,
     },
     String {
-        p: Position,
-        s: String,
+        position: Position,
+        text: String,
         color: HexColor,
     },
     Bounds {
@@ -166,739 +307,75 @@ pub enum DebugDrawCmd {
     },
 }
 
-/// Safe, precision-aware debug draw callbacks.
-#[cfg(not(target_arch = "wasm32"))]
-pub trait DebugDraw {
-    fn draw_polygon(&mut self, _transform: WorldTransform, _vertices: &[Vec2], _color: HexColor) {}
-    fn draw_solid_polygon(
-        &mut self,
-        _transform: WorldTransform,
-        _vertices: &[Vec2],
-        _radius: f32,
-        _color: HexColor,
-    ) {
-    }
-    fn draw_circle(&mut self, _center: Position, _radius: f32, _color: HexColor) {}
-    fn draw_solid_circle(
-        &mut self,
-        _transform: WorldTransform,
-        _center: Vec2,
-        _radius: f32,
-        _color: HexColor,
-    ) {
-    }
-    fn draw_solid_capsule(&mut self, _p1: Position, _p2: Position, _radius: f32, _color: HexColor) {
-    }
-    fn draw_segment(&mut self, _p1: Position, _p2: Position, _color: HexColor) {}
-    fn draw_transform(&mut self, _transform: WorldTransform) {}
-    fn draw_point(&mut self, _p: Position, _size: f32, _color: HexColor) {}
-    fn draw_string(&mut self, _p: Position, _s: &str, _color: HexColor) {}
-    fn draw_bounds(&mut self, _bounds: Aabb, _color: HexColor) {}
+/// A debug drawer that appends owned commands to a vector.
+#[derive(Debug, Default)]
+pub struct DebugDrawRecorder {
+    pub commands: Vec<DebugDrawCmd>,
 }
 
-#[derive(Copy, Clone, Debug)]
-pub struct DebugDrawOptions {
-    pub drawing_bounds: Aabb,
-    pub force_scale: f32,
-    pub joint_scale: f32,
-    pub draw_contacts: bool,
-    pub draw_anchor_a: bool,
-    pub draw_shapes: bool,
-    pub draw_chain_normals: bool,
-    pub draw_joints: bool,
-    pub draw_joint_extras: bool,
-    pub draw_bounds: bool,
-    pub draw_mass: bool,
-    pub draw_body_names: bool,
-    pub draw_graph_colors: bool,
-    pub draw_contact_features: bool,
-    pub draw_contact_normals: bool,
-    pub draw_contact_forces: bool,
-    pub draw_friction_forces: bool,
-    pub draw_islands: bool,
+impl DebugDrawRecorder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn into_commands(self) -> Vec<DebugDrawCmd> {
+        self.commands
+    }
 }
 
-impl Default for DebugDrawOptions {
-    fn default() -> Self {
-        Self {
-            drawing_bounds: Aabb::new([-1.0e9, -1.0e9], [1.0e9, 1.0e9])
-                .expect("hard-coded debug drawing bounds are valid"),
-            force_scale: 1.0,
-            joint_scale: 1.0,
-            draw_contacts: false,
-            draw_anchor_a: false,
-            draw_shapes: true,
-            draw_chain_normals: false,
-            draw_joints: true,
-            draw_joint_extras: false,
-            draw_bounds: false,
-            draw_mass: false,
-            draw_body_names: false,
-            draw_graph_colors: false,
-            draw_contact_features: false,
-            draw_contact_normals: false,
-            draw_contact_forces: false,
-            draw_friction_forces: false,
-            draw_islands: false,
+trait RecordCommands {
+    fn record(&mut self, capture: impl FnOnce(Option<&mut DebugDrawCmd>) -> DebugDrawCmd);
+}
+
+impl RecordCommands for DebugDrawRecorder {
+    fn record(&mut self, capture: impl FnOnce(Option<&mut DebugDrawCmd>) -> DebugDrawCmd) {
+        self.commands.push(capture(None));
+    }
+}
+
+struct ReuseCommands<'a> {
+    out: &'a mut Vec<DebugDrawCmd>,
+    written: usize,
+}
+
+impl RecordCommands for ReuseCommands<'_> {
+    fn record(&mut self, capture: impl FnOnce(Option<&mut DebugDrawCmd>) -> DebugDrawCmd) {
+        if let Some(previous) = self.out.get_mut(self.written) {
+            *previous = capture(Some(previous));
+        } else {
+            self.out.push(capture(None));
         }
+        self.written += 1;
     }
 }
 
-impl DebugDrawOptions {
-    /// Validate every numeric option before it crosses the Box2D ABI boundary.
-    pub fn validate(&self) -> crate::error::Result<()> {
-        if !self.drawing_bounds.is_valid() {
-            return Err(crate::error::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "drawing_bounds",
-                "finite ordered lower and upper bounds",
-            ));
-        }
-        if !self.force_scale.is_finite() {
-            return Err(crate::error::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "force_scale",
-                "a finite value",
-            ));
-        }
-        if !self.joint_scale.is_finite() {
-            return Err(crate::error::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "joint_scale",
-                "a finite value",
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn checked(self) -> crate::error::Result<ValidatedDebugDrawOptions> {
-        self.validate()?;
-        Ok(ValidatedDebugDrawOptions(self))
+impl Drop for ReuseCommands<'_> {
+    fn drop(&mut self) {
+        self.out.truncate(self.written);
     }
 }
 
-#[derive(Copy, Clone)]
-#[cfg(not(target_arch = "wasm32"))]
-struct ValidatedDebugDrawOptions(DebugDrawOptions);
-
-#[cfg(not(target_arch = "wasm32"))]
-struct DebugDrawCtx<'a> {
-    drawer: &'a mut (dyn NativeDebugDraw + 'a),
-    panic: &'a mut crate::core::callback_state::PanicSlot,
-}
-
-#[inline]
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn with_ffi_debug_draw_vertices(
-    vertices: *const ffi::b2Vec2,
-    count: i32,
-    visit: impl FnOnce(&[ffi::b2Vec2]),
-) -> bool {
-    let Ok(len) = usize::try_from(count) else {
-        return false;
+fn record_vertices(previous: Option<&mut DebugDrawCmd>, vertices: &[Vec2]) -> Vec<Vec2> {
+    let mut buffer = match previous {
+        Some(
+            DebugDrawCmd::Polygon { vertices, .. } | DebugDrawCmd::SolidPolygon { vertices, .. },
+        ) => core::mem::take(vertices),
+        _ => Vec::new(),
     };
-    if len == 0 {
-        visit(&[]);
-        return true;
-    }
-    if vertices.is_null()
-        || !vertices.is_aligned()
-        || len > ffi::B2_MAX_POLYGON_VERTICES as usize
-        || len > (isize::MAX as usize) / core::mem::size_of::<ffi::b2Vec2>()
-        || vertices
-            .addr()
-            .checked_add(len * core::mem::size_of::<ffi::b2Vec2>())
-            .is_none()
-    {
-        return false;
-    }
-    visit(unsafe { core::slice::from_raw_parts(vertices, len) });
-    true
+    buffer.clear();
+    buffer.extend_from_slice(vertices);
+    buffer
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-trait NativeDebugDraw {
-    fn invalid_output(&mut self, output: &'static str, constraint: &'static str);
-
-    fn draw_polygon(
-        &mut self,
-        transform: ffi::b2WorldTransform,
-        vertices: &[ffi::b2Vec2],
-        color: HexColor,
-    );
-    fn draw_solid_polygon(
-        &mut self,
-        transform: ffi::b2WorldTransform,
-        vertices: &[ffi::b2Vec2],
-        radius: f32,
-        color: HexColor,
-    );
-    fn draw_circle(&mut self, center: ffi::b2Pos, radius: f32, color: HexColor);
-    fn draw_solid_circle(
-        &mut self,
-        transform: ffi::b2WorldTransform,
-        center: ffi::b2Vec2,
-        radius: f32,
-        color: HexColor,
-    );
-    fn draw_solid_capsule(&mut self, p1: ffi::b2Pos, p2: ffi::b2Pos, radius: f32, color: HexColor);
-    fn draw_segment(&mut self, p1: ffi::b2Pos, p2: ffi::b2Pos, color: HexColor);
-    fn draw_transform(&mut self, transform: ffi::b2WorldTransform);
-    fn draw_point(&mut self, p: ffi::b2Pos, size: f32, color: HexColor);
-    fn draw_string(&mut self, p: ffi::b2Pos, s: &CStr, color: HexColor);
-    fn draw_bounds(&mut self, bounds: ffi::b2AABB, color: HexColor);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct SafeDebugDrawAdapter<'a> {
-    drawer: &'a mut dyn DebugDraw,
-    operation: &'static str,
-    error: Option<crate::Error>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl SafeDebugDrawAdapter<'_> {
-    fn reject(&mut self, output: &'static str, constraint: &'static str) {
-        self.error.get_or_insert(crate::Error::InvalidNativeOutput {
-            operation: self.operation,
-            output,
-            constraint,
-        });
-    }
-
-    fn transform(
-        &mut self,
-        raw: ffi::b2WorldTransform,
-        output: &'static str,
-    ) -> Option<WorldTransform> {
-        if self.error.is_some() {
-            return None;
-        }
-        match WorldTransform::from_raw(raw) {
-            Ok(value) => Some(value),
-            Err(_) => {
-                self.reject(output, "a finite rigid world transform");
-                None
-            }
-        }
-    }
-
-    fn position(&mut self, raw: ffi::b2Pos, output: &'static str) -> Option<Position> {
-        if self.error.is_some() {
-            return None;
-        }
-        let value = Position::from_raw(raw);
-        if value.is_valid() {
-            Some(value)
-        } else {
-            self.reject(output, "a finite world position");
-            None
-        }
-    }
-
-    fn vector(&mut self, raw: ffi::b2Vec2, output: &'static str) -> Option<Vec2> {
-        if self.error.is_some() {
-            return None;
-        }
-        let value = Vec2::from_raw(raw);
-        if value.is_valid() {
-            Some(value)
-        } else {
-            self.reject(output, "a finite vector");
-            None
-        }
-    }
-
-    fn non_negative(&mut self, value: f32, output: &'static str) -> Option<f32> {
-        if self.error.is_some() {
-            return None;
-        }
-        if value.is_finite() && value >= 0.0 {
-            Some(value)
-        } else {
-            self.reject(output, "a finite non-negative value");
-            None
-        }
-    }
-
-    fn vertices(&mut self, raw: &[ffi::b2Vec2]) -> Option<SmallVec<[Vec2; 8]>> {
-        if self.error.is_some() {
-            return None;
-        }
-        let vertices = raw
-            .iter()
-            .copied()
-            .map(Vec2::from_raw)
-            .collect::<SmallVec<[Vec2; 8]>>();
-        if vertices.iter().copied().all(Vec2::is_valid) {
-            Some(vertices)
-        } else {
-            self.reject("vertices", "finite vertex coordinates");
-            None
-        }
-    }
-
-    fn bounds(&mut self, raw: ffi::b2AABB) -> Option<Aabb> {
-        if self.error.is_some() {
-            return None;
-        }
-        match Aabb::from_raw(raw) {
-            Ok(value) => Some(value),
-            Err(_) => {
-                self.reject("bounds", "finite ordered lower and upper bounds");
-                None
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl NativeDebugDraw for SafeDebugDrawAdapter<'_> {
-    fn invalid_output(&mut self, output: &'static str, constraint: &'static str) {
-        self.reject(output, constraint);
-    }
-
-    fn draw_polygon(
-        &mut self,
-        transform: ffi::b2WorldTransform,
-        vertices: &[ffi::b2Vec2],
-        color: HexColor,
-    ) {
-        let Some(transform) = self.transform(transform, "transform") else {
-            return;
-        };
-        let Some(vertices) = self.vertices(vertices) else {
-            return;
-        };
-        self.drawer.draw_polygon(transform, &vertices, color);
-    }
-
-    fn draw_solid_polygon(
-        &mut self,
-        transform: ffi::b2WorldTransform,
-        vertices: &[ffi::b2Vec2],
-        radius: f32,
-        color: HexColor,
-    ) {
-        let Some(transform) = self.transform(transform, "transform") else {
-            return;
-        };
-        let Some(vertices) = self.vertices(vertices) else {
-            return;
-        };
-        let Some(radius) = self.non_negative(radius, "radius") else {
-            return;
-        };
-        self.drawer
-            .draw_solid_polygon(transform, &vertices, radius, color);
-    }
-
-    fn draw_circle(&mut self, center: ffi::b2Pos, radius: f32, color: HexColor) {
-        let Some(center) = self.position(center, "center") else {
-            return;
-        };
-        let Some(radius) = self.non_negative(radius, "radius") else {
-            return;
-        };
-        self.drawer.draw_circle(center, radius, color);
-    }
-
-    fn draw_solid_circle(
-        &mut self,
-        transform: ffi::b2WorldTransform,
-        center: ffi::b2Vec2,
-        radius: f32,
-        color: HexColor,
-    ) {
-        let Some(transform) = self.transform(transform, "transform") else {
-            return;
-        };
-        let Some(center) = self.vector(center, "center") else {
-            return;
-        };
-        let Some(radius) = self.non_negative(radius, "radius") else {
-            return;
-        };
-        self.drawer
-            .draw_solid_circle(transform, center, radius, color);
-    }
-
-    fn draw_solid_capsule(&mut self, p1: ffi::b2Pos, p2: ffi::b2Pos, radius: f32, color: HexColor) {
-        let Some(p1) = self.position(p1, "p1") else {
-            return;
-        };
-        let Some(p2) = self.position(p2, "p2") else {
-            return;
-        };
-        let Some(radius) = self.non_negative(radius, "radius") else {
-            return;
-        };
-        self.drawer.draw_solid_capsule(p1, p2, radius, color);
-    }
-
-    fn draw_segment(&mut self, p1: ffi::b2Pos, p2: ffi::b2Pos, color: HexColor) {
-        let Some(p1) = self.position(p1, "p1") else {
-            return;
-        };
-        let Some(p2) = self.position(p2, "p2") else {
-            return;
-        };
-        self.drawer.draw_segment(p1, p2, color);
-    }
-
-    fn draw_transform(&mut self, transform: ffi::b2WorldTransform) {
-        let Some(transform) = self.transform(transform, "transform") else {
-            return;
-        };
-        self.drawer.draw_transform(transform);
-    }
-
-    fn draw_point(&mut self, p: ffi::b2Pos, size: f32, color: HexColor) {
-        let Some(p) = self.position(p, "point") else {
-            return;
-        };
-        let Some(size) = self.non_negative(size, "size") else {
-            return;
-        };
-        self.drawer.draw_point(p, size, color);
-    }
-
-    fn draw_string(&mut self, p: ffi::b2Pos, s: &CStr, color: HexColor) {
-        let Some(p) = self.position(p, "point") else {
-            return;
-        };
-        self.drawer.draw_string(p, &s.to_string_lossy(), color);
-    }
-
-    fn draw_bounds(&mut self, bounds: ffi::b2AABB, color: HexColor) {
-        let Some(bounds) = self.bounds(bounds) else {
-            return;
-        };
-        self.drawer.draw_bounds(bounds, color);
-    }
-}
-
-/// Reborrow the stack context installed immediately around `b2World_Draw`.
-///
-/// # Safety
-///
-/// `context` must be the non-null pointer installed by `draw_with_adapter`. Box2D must invoke
-/// callbacks synchronously and serially, and must not retain the pointer after `b2World_Draw`.
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn native_debug_draw_context<'a>(
-    context: *mut core::ffi::c_void,
-) -> Option<&'a mut DebugDrawCtx<'a>> {
-    let context = context.cast::<DebugDrawCtx<'a>>();
-    if context.is_null() || !context.is_aligned() {
-        None
-    } else {
-        Some(unsafe { &mut *context })
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe fn run_native_debug_draw_callback<'a>(
-    context: *mut core::ffi::c_void,
-    callback: impl FnOnce(&mut (dyn NativeDebugDraw + 'a)),
-) {
-    let Some(ctx) = (unsafe { native_debug_draw_context::<'a>(context) }) else {
-        return;
-    };
-    crate::core::callback_state::invoke_owner_callback(ctx.panic, (), || {
-        callback(ctx.drawer);
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_polygon_cb(
-    transform: ffi::b2WorldTransform,
-    vertices: *const ffi::b2Vec2,
-    count: i32,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            let valid = with_ffi_debug_draw_vertices(vertices, count, |vertices| {
-                drawer.draw_polygon(transform, vertices, HexColor::from_raw(color));
-            });
-            if !valid {
-                drawer.invalid_output(
-                    "vertices",
-                    "a non-negative bounded count and a non-null aligned pointer when non-empty",
-                );
-            }
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_solid_polygon_cb(
-    transform: ffi::b2WorldTransform,
-    vertices: *const ffi::b2Vec2,
-    count: i32,
-    radius: f32,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            let valid = with_ffi_debug_draw_vertices(vertices, count, |vertices| {
-                drawer.draw_solid_polygon(transform, vertices, radius, HexColor::from_raw(color));
-            });
-            if !valid {
-                drawer.invalid_output(
-                    "vertices",
-                    "a non-negative bounded count and a non-null aligned pointer when non-empty",
-                );
-            }
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_circle_cb(
-    center: ffi::b2Pos,
-    radius: f32,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            drawer.draw_circle(center, radius, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_solid_circle_cb(
-    transform: ffi::b2WorldTransform,
-    center: ffi::b2Vec2,
-    radius: f32,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            drawer.draw_solid_circle(transform, center, radius, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_solid_capsule_cb(
-    p1: ffi::b2Pos,
-    p2: ffi::b2Pos,
-    radius: f32,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            drawer.draw_solid_capsule(p1, p2, radius, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_line_cb(
-    p1: ffi::b2Pos,
-    p2: ffi::b2Pos,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            drawer.draw_segment(p1, p2, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_transform_cb(
-    transform: ffi::b2WorldTransform,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| drawer.draw_transform(transform));
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_point_cb(
-    p: ffi::b2Pos,
-    size: f32,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            drawer.draw_point(p, size, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_string_cb(
-    p: ffi::b2Pos,
-    s: *const core::ffi::c_char,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            if s.is_null() {
-                drawer.invalid_output("string", "a non-null NUL-terminated string pointer");
-                return;
-            }
-            let s = CStr::from_ptr(s);
-            drawer.draw_string(p, s, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-unsafe extern "C" fn draw_bounds_cb(
-    bounds: ffi::b2AABB,
-    color: ffi::b2HexColor,
-    context: *mut core::ffi::c_void,
-) {
-    unsafe {
-        run_native_debug_draw_callback(context, |drawer| {
-            drawer.draw_bounds(bounds, HexColor::from_raw(color));
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn install_debug_draw_callbacks(dd: &mut ffi::b2DebugDraw) {
-    dd.DrawPolygonFcn = Some(draw_polygon_cb);
-    dd.DrawSolidPolygonFcn = Some(draw_solid_polygon_cb);
-    dd.DrawCircleFcn = Some(draw_circle_cb);
-    dd.DrawSolidCircleFcn = Some(draw_solid_circle_cb);
-    dd.DrawSolidCapsuleFcn = Some(draw_solid_capsule_cb);
-    dd.DrawLineFcn = Some(draw_line_cb);
-    dd.DrawTransformFcn = Some(draw_transform_cb);
-    dd.DrawPointFcn = Some(draw_point_cb);
-    dd.DrawStringFcn = Some(draw_string_cb);
-    dd.DrawBoundsFcn = Some(draw_bounds_cb);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn apply_debug_draw_options(
-    dd: &mut ffi::b2DebugDraw,
-    opts: DebugDrawOptions,
-    context: *mut core::ffi::c_void,
-) {
-    dd.drawingBounds = opts.drawing_bounds.into_raw();
-    dd.forceScale = opts.force_scale;
-    dd.jointScale = opts.joint_scale;
-    dd.drawContacts = opts.draw_contacts;
-    dd.drawAnchorA = opts.draw_anchor_a;
-    dd.drawShapes = opts.draw_shapes;
-    dd.drawChainNormals = opts.draw_chain_normals;
-    dd.drawJoints = opts.draw_joints;
-    dd.drawJointExtras = opts.draw_joint_extras;
-    dd.drawBounds = opts.draw_bounds;
-    dd.drawMass = opts.draw_mass;
-    dd.drawBodyNames = opts.draw_body_names;
-    dd.drawGraphColors = opts.draw_graph_colors;
-    dd.drawContactFeatures = opts.draw_contact_features;
-    dd.drawContactNormals = opts.draw_contact_normals;
-    dd.drawContactForces = opts.draw_contact_forces;
-    dd.drawFrictionForces = opts.draw_friction_forces;
-    dd.drawIslands = opts.draw_islands;
-    dd.context = context;
-}
-
-/// Run both replay-world and recorded-query drawing under one replay-owned panic boundary.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn draw_replay_player(
-    player: *mut ffi::b2RecPlayer,
-    world: ffi::b2WorldId,
-    drawer: &mut impl DebugDraw,
-    options: DebugDrawOptions,
-    query_index: i32,
-) -> crate::error::Result<crate::core::callback_state::PanicSlot> {
-    crate::core::callback_state::check_not_in_callback()?;
-    let options = options.checked()?;
-    let drawer: &mut dyn DebugDraw = drawer;
-    let mut adapter = SafeDebugDrawAdapter {
-        drawer,
-        operation: "ReplayPlayer::debug_draw",
-        error: None,
-    };
-    let mut panic = crate::core::callback_state::PanicSlot::default();
-    {
-        let adapter: &mut dyn NativeDebugDraw = &mut adapter;
-        let mut context = DebugDrawCtx {
-            drawer: adapter,
-            panic: &mut panic,
-        };
-        let context_pointer = core::ptr::from_mut(&mut context).cast::<core::ffi::c_void>();
-        let mut draw = unsafe { ffi::b2DefaultDebugDraw() };
-        install_debug_draw_callbacks(&mut draw);
-        apply_debug_draw_options(&mut draw, options.0, context_pointer);
-
-        unsafe { ffi::b2World_Draw(world, &mut draw) };
-        if !panic.has_panicked() {
-            unsafe { ffi::b2RecPlayer_DrawFrameQueries(player, &mut draw, query_index) };
-        }
-    }
-    if let Some(error) = adapter.error {
-        return Err(error);
-    }
-    Ok(panic)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct CollectDebugDraw<'a> {
-    cmds: &'a mut Vec<DebugDrawCmd>,
-    len: usize,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<'a> CollectDebugDraw<'a> {
-    fn new(cmds: &'a mut Vec<DebugDrawCmd>) -> Self {
-        Self { cmds, len: 0 }
-    }
-
-    fn finish(self) {
-        self.cmds.truncate(self.len);
-    }
-
-    fn replace_or_push(&mut self, cmd: DebugDrawCmd) {
-        if let Some(slot) = self.cmds.get_mut(self.len) {
-            *slot = cmd;
-        } else {
-            self.cmds.push(cmd);
-        }
-        self.len += 1;
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl DebugDraw for CollectDebugDraw<'_> {
+impl<Buffer: RecordCommands> DebugDraw for Buffer {
     fn draw_polygon(&mut self, transform: WorldTransform, vertices: &[Vec2], color: HexColor) {
-        match self.cmds.get_mut(self.len) {
-            Some(DebugDrawCmd::Polygon {
-                transform: stored_transform,
-                vertices: stored,
-                color: stored_color,
-            }) => {
-                *stored_transform = transform;
-                stored.clear();
-                stored.extend_from_slice(vertices);
-                *stored_color = color;
-                self.len += 1;
-            }
-            _ => self.replace_or_push(DebugDrawCmd::Polygon {
-                transform,
-                vertices: vertices.to_vec(),
-                color,
-            }),
-        }
+        self.record(|previous| DebugDrawCmd::Polygon {
+            transform,
+            vertices: record_vertices(previous, vertices),
+            color,
+        });
     }
 
     fn draw_solid_polygon(
@@ -908,31 +385,16 @@ impl DebugDraw for CollectDebugDraw<'_> {
         radius: f32,
         color: HexColor,
     ) {
-        match self.cmds.get_mut(self.len) {
-            Some(DebugDrawCmd::SolidPolygon {
-                transform: stored_transform,
-                vertices: stored_vertices,
-                radius: stored_radius,
-                color: stored_color,
-            }) => {
-                *stored_transform = transform;
-                stored_vertices.clear();
-                stored_vertices.extend_from_slice(vertices);
-                *stored_radius = radius;
-                *stored_color = color;
-                self.len += 1;
-            }
-            _ => self.replace_or_push(DebugDrawCmd::SolidPolygon {
-                transform,
-                vertices: vertices.to_vec(),
-                radius,
-                color,
-            }),
-        }
+        self.record(|previous| DebugDrawCmd::SolidPolygon {
+            transform,
+            vertices: record_vertices(previous, vertices),
+            radius,
+            color,
+        });
     }
 
     fn draw_circle(&mut self, center: Position, radius: f32, color: HexColor) {
-        self.replace_or_push(DebugDrawCmd::Circle {
+        self.record(|_| DebugDrawCmd::Circle {
             center,
             radius,
             color,
@@ -946,7 +408,7 @@ impl DebugDraw for CollectDebugDraw<'_> {
         radius: f32,
         color: HexColor,
     ) {
-        self.replace_or_push(DebugDrawCmd::SolidCircle {
+        self.record(|_| DebugDrawCmd::SolidCircle {
             transform,
             center,
             radius,
@@ -955,7 +417,7 @@ impl DebugDraw for CollectDebugDraw<'_> {
     }
 
     fn draw_solid_capsule(&mut self, p1: Position, p2: Position, radius: f32, color: HexColor) {
-        self.replace_or_push(DebugDrawCmd::SolidCapsule {
+        self.record(|_| DebugDrawCmd::SolidCapsule {
             p1,
             p2,
             radius,
@@ -963,779 +425,588 @@ impl DebugDraw for CollectDebugDraw<'_> {
         });
     }
 
-    fn draw_segment(&mut self, p1: Position, p2: Position, color: HexColor) {
-        self.replace_or_push(DebugDrawCmd::Segment { p1, p2, color });
+    fn draw_line(&mut self, p1: Position, p2: Position, color: HexColor) {
+        self.record(|_| DebugDrawCmd::Line { p1, p2, color });
     }
 
     fn draw_transform(&mut self, transform: WorldTransform) {
-        self.replace_or_push(DebugDrawCmd::Transform(transform));
+        self.record(|_| DebugDrawCmd::Transform(transform));
     }
 
-    fn draw_point(&mut self, p: Position, size: f32, color: HexColor) {
-        self.replace_or_push(DebugDrawCmd::Point { p, size, color });
+    fn draw_point(&mut self, position: Position, size: f32, color: HexColor) {
+        self.record(|_| DebugDrawCmd::Point {
+            position,
+            size,
+            color,
+        });
     }
 
-    fn draw_string(&mut self, p: Position, s: &str, color: HexColor) {
-        match self.cmds.get_mut(self.len) {
-            Some(DebugDrawCmd::String {
-                p: stored_p,
-                s: stored_s,
-                color: stored_color,
-            }) => {
-                *stored_p = p;
-                stored_s.clear();
-                stored_s.push_str(s);
-                *stored_color = color;
-                self.len += 1;
-            }
-            _ => self.replace_or_push(DebugDrawCmd::String {
-                p,
-                s: s.to_owned(),
+    fn draw_string(&mut self, position: Position, text: &str, color: HexColor) {
+        self.record(|previous| {
+            let mut buffer = match previous {
+                Some(DebugDrawCmd::String { text, .. }) => core::mem::take(text),
+                _ => String::new(),
+            };
+            buffer.clear();
+            buffer.push_str(text);
+            DebugDrawCmd::String {
+                position,
+                text: buffer,
                 color,
-            }),
-        }
+            }
+        });
     }
 
     fn draw_bounds(&mut self, bounds: Aabb, color: HexColor) {
-        self.replace_or_push(DebugDrawCmd::Bounds { bounds, color });
+        self.record(|_| DebugDrawCmd::Bounds { bounds, color });
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl World {
-    /// Collect debug draw commands into a vector (fully safe).
+    /// Draw geometry and diagnostics from a shared world borrow. Callback panics resume here.
     ///
-    /// This calls into Box2D debug draw but does not invoke user code during the draw.
-    pub fn debug_draw_collect(
-        &mut self,
-        opts: DebugDrawOptions,
-    ) -> crate::error::Result<Vec<DebugDrawCmd>> {
-        check_world_available(self)?;
-        let opts = opts.checked()?;
-        let mut cmds = Vec::new();
-        self.debug_draw_collect_into_validated(&mut cmds, opts)?;
-        Ok(cmds)
-    }
-
-    fn debug_draw_collect_into_validated(
-        &mut self,
-        out: &mut Vec<DebugDrawCmd>,
-        opts: ValidatedDebugDrawOptions,
-    ) -> crate::error::Result<()> {
-        let mut collector = CollectDebugDraw::new(out);
-        let result =
-            self.debug_draw_validated(&mut collector, opts, "World::debug_draw_collect_into");
-        collector.finish();
-        if result.is_err() {
-            out.clear();
-        }
-        result
-    }
-
-    /// Collect debug draw commands into a caller-owned buffer.
-    ///
-    /// This reuses the outer command buffer and, when the command sequence stays stable, also
-    /// reuses nested polygon vertex and string storage. Returns `Error::InCallback` if called
-    /// while Box2D is already executing a callback.
-    pub fn debug_draw_collect_into(
-        &mut self,
-        out: &mut Vec<DebugDrawCmd>,
-        opts: DebugDrawOptions,
-    ) -> crate::error::Result<()> {
-        check_world_available(self)?;
-        self.debug_draw_collect_into_validated(out, opts.checked()?)
-    }
-
-    fn draw_with_adapter(
-        &mut self,
-        adapter: &mut dyn NativeDebugDraw,
-        opts: ValidatedDebugDrawOptions,
-    ) {
-        crate::core::callback_state::run_debug_draw_boundary(
-            crate::core::callback_state::CallbackOwnerToken::world(self.core().brand.token()),
-            || {
-                let mut callback_panic = crate::core::callback_state::PanicSlot::default();
-                {
-                    let mut ctx = DebugDrawCtx {
-                        drawer: adapter,
-                        panic: &mut callback_panic,
-                    };
-                    let context = core::ptr::from_mut(&mut ctx).cast::<core::ffi::c_void>();
-                    let mut dd = unsafe { ffi::b2DefaultDebugDraw() };
-                    install_debug_draw_callbacks(&mut dd);
-                    apply_debug_draw_options(&mut dd, opts.0, context);
-
-                    unsafe { ffi::b2World_Draw(self.raw(), &mut dd) };
-                }
-                callback_panic
-            },
-            |callback_panic, panic| {
-                callback_panic.map(|callback_panic| {
-                    panic.absorb(callback_panic);
-                })
-            },
+    /// # Panics
+    /// Panics on invalid options or a nested debug draw of this same world.
+    pub fn debug_draw<D: DebugDraw>(&self, drawer: &mut D, options: DebugDrawOptions) {
+        assert_not_in_callback("World::debug_draw");
+        assert!(
+            !self.debug_draw_active.replace(true),
+            "nested debug drawing on the same World is not supported"
         );
-    }
-
-    fn debug_draw_validated(
-        &mut self,
-        drawer: &mut impl DebugDraw,
-        opts: ValidatedDebugDrawOptions,
-        operation: &'static str,
-    ) -> crate::error::Result<()> {
-        let drawer: &mut dyn DebugDraw = drawer;
-        let mut adapter = SafeDebugDrawAdapter {
+        let _active = DebugDrawActiveGuard(&self.debug_draw_active);
+        let mut context = DrawContext {
             drawer,
-            operation,
-            error: None,
+            panic: SyncPanicSlot::default(),
         };
-        self.draw_with_adapter(&mut adapter, opts);
-        adapter.error.map_or(Ok(()), Err)
+        let mut draw = unsafe { ffi::b2DefaultDebugDraw() };
+        options.apply(&mut draw);
+        if draw.drawJoints && draw.drawJointExtras && !self.joints_without_draw_extras.is_empty() {
+            draw.drawJointExtras = false;
+        }
+        draw.DrawPolygonFcn = Some(draw_polygon::<D>);
+        draw.DrawSolidPolygonFcn = Some(draw_solid_polygon::<D>);
+        draw.DrawCircleFcn = Some(draw_circle::<D>);
+        draw.DrawSolidCircleFcn = Some(draw_solid_circle::<D>);
+        draw.DrawSolidCapsuleFcn = Some(draw_solid_capsule::<D>);
+        draw.DrawLineFcn = Some(draw_line::<D>);
+        draw.DrawTransformFcn = Some(draw_transform::<D>);
+        draw.DrawPointFcn = Some(draw_point::<D>);
+        draw.DrawStringFcn = Some(draw_string::<D>);
+        draw.DrawBoundsFcn = Some(draw_bounds::<D>);
+        draw.context = ptr::from_mut(&mut context).cast();
+        // SAFETY: Box2D invokes drawing callbacks synchronously and does not retain the context.
+        unsafe { ffi::b2World_Draw(self.raw(), &mut draw) };
+        context.panic.resume_if_panicked();
     }
 
-    /// Draw the world through the safe, precision-aware callback interface.
-    ///
-    /// Box2D invokes the draw callbacks while traversing internal world state. During this call,
-    /// any attempt to call into the Box2D world through `boxdd` returns `Error::InCallback`.
-    pub fn debug_draw(
-        &mut self,
-        drawer: &mut impl DebugDraw,
-        opts: DebugDrawOptions,
-    ) -> crate::error::Result<()> {
-        check_world_available(self)?;
-        self.debug_draw_validated(drawer, opts.checked()?, "World::debug_draw")
+    /// Collect owned commands for later rendering.
+    #[must_use]
+    pub fn debug_draw_collect(&self, options: DebugDrawOptions) -> Vec<DebugDrawCmd> {
+        let mut recorder = DebugDrawRecorder::new();
+        self.debug_draw(&mut recorder, options);
+        recorder.into_commands()
+    }
+
+    /// Collect commands, replacing the contents of `out` and reusing its capacity. Polygon
+    /// vertex buffers and strings are reused when a matching command recurs at the same index.
+    pub fn debug_draw_collect_into(&self, options: DebugDrawOptions, out: &mut Vec<DebugDrawCmd>) {
+        let mut recorder = ReuseCommands { out, written: 0 };
+        self.debug_draw(&mut recorder, options);
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+struct DebugDrawActiveGuard<'a>(&'a Cell<bool>);
+
+impl Drop for DebugDrawActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+struct DrawContext<'a, D> {
+    drawer: &'a mut D,
+    panic: SyncPanicSlot,
+}
+
+unsafe fn with_drawer<D: DebugDraw>(context: *mut c_void, draw: impl FnOnce(&mut D)) {
+    // SAFETY: Each trampoline is paired with its DrawContext and called during b2World_Draw.
+    let context = unsafe { &mut *context.cast::<DrawContext<'_, D>>() };
+    context.panic.catch((), || draw(context.drawer));
+}
+
+unsafe extern "C" fn draw_polygon<D: DebugDraw>(
+    transform: ffi::b2WorldTransform,
+    vertices: *const ffi::b2Vec2,
+    count: i32,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            let vertices = if count <= 0 || vertices.is_null() {
+                &[]
+            } else {
+                Vec2::from_ffi_slice(slice::from_raw_parts(vertices, count as usize))
+            };
+            drawer.draw_polygon(transform.into(), vertices, HexColor::from_raw(color));
+        });
+    }
+}
+
+unsafe extern "C" fn draw_solid_polygon<D: DebugDraw>(
+    transform: ffi::b2WorldTransform,
+    vertices: *const ffi::b2Vec2,
+    count: i32,
+    radius: f32,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            let vertices = if count <= 0 || vertices.is_null() {
+                &[]
+            } else {
+                Vec2::from_ffi_slice(slice::from_raw_parts(vertices, count as usize))
+            };
+            drawer.draw_solid_polygon(
+                transform.into(),
+                vertices,
+                radius,
+                HexColor::from_raw(color),
+            );
+        });
+    }
+}
+
+unsafe extern "C" fn draw_circle<D: DebugDraw>(
+    center: ffi::b2Pos,
+    radius: f32,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            drawer.draw_circle(center.into(), radius, HexColor::from_raw(color))
+        })
+    };
+}
+
+unsafe extern "C" fn draw_solid_circle<D: DebugDraw>(
+    transform: ffi::b2WorldTransform,
+    center: ffi::b2Vec2,
+    radius: f32,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            drawer.draw_solid_circle(
+                transform.into(),
+                center.into(),
+                radius,
+                HexColor::from_raw(color),
+            )
+        });
+    }
+}
+
+unsafe extern "C" fn draw_solid_capsule<D: DebugDraw>(
+    p1: ffi::b2Pos,
+    p2: ffi::b2Pos,
+    radius: f32,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            drawer.draw_solid_capsule(p1.into(), p2.into(), radius, HexColor::from_raw(color))
+        })
+    };
+}
+
+unsafe extern "C" fn draw_line<D: DebugDraw>(
+    p1: ffi::b2Pos,
+    p2: ffi::b2Pos,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            drawer.draw_line(p1.into(), p2.into(), HexColor::from_raw(color))
+        })
+    };
+}
+
+unsafe extern "C" fn draw_transform<D: DebugDraw>(
+    transform: ffi::b2WorldTransform,
+    context: *mut c_void,
+) {
+    unsafe { with_drawer::<D>(context, |drawer| drawer.draw_transform(transform.into())) };
+}
+
+unsafe extern "C" fn draw_point<D: DebugDraw>(
+    position: ffi::b2Pos,
+    size: f32,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            drawer.draw_point(position.into(), size, HexColor::from_raw(color))
+        })
+    };
+}
+
+unsafe extern "C" fn draw_string<D: DebugDraw>(
+    position: ffi::b2Pos,
+    text: *const c_char,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            let text = if text.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(text).to_string_lossy()
+            };
+            drawer.draw_string(position.into(), &text, HexColor::from_raw(color));
+        });
+    }
+}
+
+unsafe extern "C" fn draw_bounds<D: DebugDraw>(
+    bounds: ffi::b2AABB,
+    color: ffi::b2HexColor,
+    context: *mut c_void,
+) {
+    unsafe {
+        with_drawer::<D>(context, |drawer| {
+            drawer.draw_bounds(bounds.into(), HexColor::from_raw(color))
+        })
+    };
+}
+
+#[cfg(feature = "bytemuck")]
+mod bytemuck_interop {
+    use super::HexColor;
+
+    unsafe impl bytemuck::Zeroable for HexColor {}
+    unsafe impl bytemuck::Pod for HexColor {}
+}
+
+#[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
     use super::*;
+    use crate::{
+        BodyDef, Capsule, Circle, FilterJointDef, JointBase, MoverJointDef, PogoJointDef, Polygon,
+        RevoluteJointDef, Segment, ShapeDef, ShapeId, SurfaceMaterial, WeldJointDef,
+    };
 
-    fn test_position(x: f64, y: f64) -> Position {
-        #[cfg(feature = "double-precision")]
-        {
-            Position::new(x, y)
-        }
-
-        #[cfg(not(feature = "double-precision"))]
-        {
-            Position::new(x as f32, y as f32)
-        }
-    }
-
-    fn assert_position_eq(actual: Position, expected: Position) {
-        assert_eq!(actual.x, expected.x);
-        assert_eq!(actual.y, expected.y);
-    }
-
-    fn test_context<'a>(
-        drawer: &'a mut dyn NativeDebugDraw,
-        panic: &'a mut crate::core::callback_state::PanicSlot,
-    ) -> DebugDrawCtx<'a> {
-        DebugDrawCtx { drawer, panic }
-    }
-
-    #[test]
-    fn invalid_options_are_rejected_before_native_debug_draw() {
-        struct NoopDrawer;
-        impl DebugDraw for NoopDrawer {}
-
-        let invalid_bounds = DebugDrawOptions {
-            drawing_bounds: Aabb {
-                lower: [f32::NAN, 0.0].into(),
-                upper: [1.0, 1.0].into(),
-            },
-            ..DebugDrawOptions::default()
-        };
-        let invalid_scale = DebugDrawOptions {
-            force_scale: f32::INFINITY,
-            ..DebugDrawOptions::default()
-        };
-        assert_eq!(
-            invalid_bounds.validate().unwrap_err(),
-            crate::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "drawing_bounds",
-                "finite ordered lower and upper bounds",
-            )
+    fn scene(origin: Position) -> World {
+        let mut world = World::default();
+        let ground = world.create_body(BodyDef::static_body().position(origin));
+        let actor = world.create_body(
+            BodyDef::dynamic()
+                .position(origin + 5.0 * Vec2::X)
+                .name("actor"),
         );
-        assert_eq!(
-            invalid_scale.validate().unwrap_err(),
-            crate::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "force_scale",
-                "a finite value",
-            )
-        );
-
-        let mut world = crate::Foundation::initialize_default()
-            .unwrap()
-            .create_world(
-                crate::Foundation::get()
-                    .expect("Foundation must be initialized before constructing a WorldDef")
-                    .world_def(),
-            )
+        let circle = Circle::new([0.25, 0.0], 0.5);
+        let capsule = Capsule::new([0.0, -0.5], [0.0, 0.5], 0.25);
+        let segment = Segment::new([-2.0, -1.0], [2.0, -1.0]);
+        let polygon = Polygon::rounded_box(1.0, 0.5, 0.1);
+        let def = ShapeDef::default()
+            .material(SurfaceMaterial::default().custom_color(HexColor::BOX2D_BLUE.0));
+        world.create_polygon_shape(ground, def, polygon).unwrap();
+        world.create_segment_shape(ground, def, segment).unwrap();
+        world.create_circle_shape(actor, def, circle).unwrap();
+        world.create_capsule_shape(actor, def, capsule).unwrap();
+        let base = JointBase::new(ground, actor);
+        world.create_weld_joint(WeldJointDef::new(base)).unwrap();
+        world
+            .create_revolute_joint(RevoluteJointDef::new(base))
             .unwrap();
-        let mut out = Vec::new();
-        let mut drawer = NoopDrawer;
-        assert_eq!(
-            world.debug_draw_collect(invalid_bounds).unwrap_err(),
-            crate::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "drawing_bounds",
-                "finite ordered lower and upper bounds",
-            )
+        world
+            .create_filter_joint(FilterJointDef::new(base))
+            .unwrap();
+        world
+    }
+
+    #[test]
+    fn rgb_channels_and_options_match_the_native_interface() {
+        let color = HexColor::from_rgb(255, 128, 64);
+        assert_eq!(color.0, 0xff8040);
+        assert_eq!(color.to_rgb_u8(), [255, 128, 64]);
+        assert_eq!(color.to_rgb_f32(), [1.0, 128.0 / 255.0, 64.0 / 255.0]);
+        let mut raw = unsafe { ffi::b2DefaultDebugDraw() };
+        let options = DebugDrawOptions::default();
+        assert_eq!(options.draw_shapes, raw.drawShapes);
+        assert_eq!(options.draw_joints, raw.drawJoints);
+        assert_eq!(options.drawing_bounds, raw.drawingBounds.into());
+
+        let aabb = Aabb::new([-2.0, -3.0], [2.0, 3.0]);
+        options
+            .shapes(false)
+            .joints(true)
+            .joint_extras(true)
+            .bounds(true)
+            .mass(true)
+            .body_names(true)
+            .contacts(true)
+            .graph_colors(true)
+            .contact_normals(true)
+            .contact_forces(true)
+            .contact_features(true)
+            .friction_forces(true)
+            .islands(true)
+            .drawing_bounds(aabb)
+            .apply(&mut raw);
+        assert!(!raw.drawShapes);
+        assert!(
+            raw.drawJoints
+                && raw.drawJointExtras
+                && raw.drawBounds
+                && raw.drawMass
+                && raw.drawBodyNames
         );
-        assert_eq!(
-            world
-                .debug_draw_collect_into(&mut out, invalid_bounds)
-                .unwrap_err(),
-            crate::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "drawing_bounds",
-                "finite ordered lower and upper bounds",
-            )
+        assert!(
+            raw.drawContacts
+                && raw.drawGraphColors
+                && raw.drawContactNormals
+                && raw.drawContactFeatures
         );
-        assert_eq!(
-            world.debug_draw(&mut drawer, invalid_scale).unwrap_err(),
-            crate::Error::invalid_argument(
-                "DebugDrawOptions::validate",
-                "force_scale",
-                "a finite value",
-            )
+        assert!(raw.drawContactForces && raw.drawFrictionForces && raw.drawIslands);
+        assert_eq!(Aabb::from(raw.drawingBounds), aabb);
+    }
+
+    #[test]
+    fn records_world_geometry_annotations_and_joint_primitives() {
+        let origin = Position::new(8.0, 3.0);
+        let world = scene(origin);
+        let options = DebugDrawOptions::default()
+            .bounds(true)
+            .joints(true)
+            .mass(true)
+            .body_names(true);
+        let actor = origin + 5.0 * Vec2::X;
+        let mut recorder = DebugDrawRecorder::new();
+        world.debug_draw(&mut recorder, options);
+        let commands = recorder.into_commands();
+        assert_eq!(commands, world.debug_draw_collect(options));
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::SolidPolygon { transform, vertices, radius, color }
+            if transform.p == origin && vertices.len() == 4 && *radius == 0.1 && *color == HexColor::BOX2D_BLUE
+        )));
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::SolidCircle { transform, center, radius, .. }
+            if transform.p == actor && *center == Vec2::new(0.25, 0.0) && *radius == 0.5
+        )));
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::SolidCapsule { p1, p2, radius, .. }
+            if *p1 == actor - 0.5 * Vec2::Y && *p2 == actor + 0.5 * Vec2::Y && *radius == 0.25
+        )));
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::Line { p1, p2, .. }
+            if *p1 == origin + Vec2::new(-2.0, -1.0) && *p2 == origin + Vec2::new(2.0, -1.0)
+        )));
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, DebugDrawCmd::Transform(_)))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, DebugDrawCmd::Bounds { .. }))
+        );
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::Point { position, size, .. } if *position == actor && *size == 8.0
+        )));
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, DebugDrawCmd::String { text, .. } if text == "actor"))
+        );
+        assert!(commands.iter().any(
+            |cmd| matches!(cmd, DebugDrawCmd::Polygon { vertices, .. } if vertices.len() == 4)
+        ));
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, DebugDrawCmd::Circle { center, .. } if *center == actor))
         );
     }
 
     #[test]
-    fn safe_adapter_rejects_invalid_native_values_before_user_dispatch() {
-        #[derive(Default)]
-        struct CountDraws(usize);
+    fn draw_regions_and_reusable_command_buffer() {
+        let world = scene(Position::ZERO);
+        let options = DebugDrawOptions::default();
+        let mut out = Vec::with_capacity(32);
+        let capacity = out.capacity();
+        world.debug_draw_collect_into(options, &mut out);
+        assert_eq!(out.len(), 4);
+        let region = Aabb::new([-3.0, -2.0], [3.0, 2.0]);
+        let clipped = options.drawing_bounds(region);
+        world.debug_draw_collect_into(clipped, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(
+            out.iter()
+                .any(|cmd| matches!(cmd, DebugDrawCmd::SolidPolygon { .. }))
+        );
+        world.debug_draw_collect_into(clipped.use_drawing_bounds(false), &mut out);
+        assert_eq!(out.len(), 4);
+        world.debug_draw_collect_into(options.shapes(false), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), capacity);
+    }
 
-        impl DebugDraw for CountDraws {
-            fn draw_transform(&mut self, _transform: WorldTransform) {
-                self.0 += 1;
-            }
-
-            fn draw_point(&mut self, _p: Position, _size: f32, _color: HexColor) {
-                self.0 += 1;
+    #[test]
+    fn repeated_draws_retain_polygon_and_string_capacity() {
+        let world = scene(Position::ZERO);
+        let options = DebugDrawOptions::default().body_names(true);
+        let mut out = world.debug_draw_collect(options);
+        for command in &mut out {
+            match command {
+                DebugDrawCmd::SolidPolygon { vertices, .. } => vertices.reserve(128),
+                DebugDrawCmd::String { text, .. } => text.reserve(128),
+                _ => {}
             }
         }
-
-        let mut drawer = CountDraws::default();
-        let error = {
-            let mut adapter = SafeDebugDrawAdapter {
-                drawer: &mut drawer,
-                operation: "test_debug_draw",
-                error: None,
-            };
-            let mut invalid = WorldTransform::IDENTITY.into_raw();
-            invalid.q.c = f32::NAN;
-
-            adapter.draw_transform(invalid);
-            adapter.draw_point(Position::ZERO.into_raw(), 1.0, HexColor::WHITE);
-            adapter.error
-        };
-        assert_eq!(drawer.0, 0);
-        assert_eq!(
-            error,
-            Some(crate::Error::InvalidNativeOutput {
-                operation: "test_debug_draw",
-                output: "transform",
-                constraint: "a finite rigid world transform",
-            })
-        );
+        world.debug_draw_collect_into(options, &mut out);
+        assert!(out.iter().any(|cmd| matches!(cmd, DebugDrawCmd::SolidPolygon { vertices, .. } if vertices.capacity() >= 128)));
+        assert!(out.iter().any(|cmd| matches!(cmd, DebugDrawCmd::String { text, .. } if text == "actor" && text.capacity() >= 128)));
     }
 
     #[test]
-    fn box2d_32_callbacks_dispatch_every_command() {
-        #[cfg(feature = "double-precision")]
-        let far = 1_000_000_000_000.25;
-        #[cfg(not(feature = "double-precision"))]
-        let far = 1_000_000.25;
-
-        let transform = WorldTransform::from_pos_angle(test_position(far, -far), 0.25).unwrap();
-        let circle_center = test_position(far + 10.5, -far - 20.25);
-        let p1 = test_position(far + 1.0, -far - 2.0);
-        let p2 = test_position(far + 3.0, -far - 4.0);
-        let vertices = [Vec2::new(-1.0, -2.0), Vec2::new(3.0, 4.0)];
-        let raw_vertices = vertices.map(Vec2::into_raw);
-        let local_center = Vec2::new(0.5, -0.75);
-        let bounds = Aabb::new([-5.0, -6.0], [7.0, 8.0]).unwrap();
-        let color = HexColor::from_rgb(0x12, 0x34, 0x56);
-        let mut commands = Vec::new();
-        let mut panic = crate::core::callback_state::PanicSlot::default();
-
-        {
-            let mut collector = CollectDebugDraw::new(&mut commands);
-            {
-                let drawer: &mut dyn DebugDraw = &mut collector;
-                let mut adapter = SafeDebugDrawAdapter {
-                    drawer,
-                    operation: "test",
-                    error: None,
-                };
-                let adapter: &mut dyn NativeDebugDraw = &mut adapter;
-                let mut ctx = test_context(adapter, &mut panic);
-                let context = core::ptr::from_mut(&mut ctx).cast::<core::ffi::c_void>();
-                let mut dd = unsafe { ffi::b2DefaultDebugDraw() };
-                install_debug_draw_callbacks(&mut dd);
-
-                unsafe {
-                    dd.DrawPolygonFcn.unwrap()(
-                        transform.into_raw(),
-                        raw_vertices.as_ptr(),
-                        raw_vertices.len() as i32,
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawSolidPolygonFcn.unwrap()(
-                        transform.into_raw(),
-                        raw_vertices.as_ptr(),
-                        raw_vertices.len() as i32,
-                        0.125,
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawCircleFcn.unwrap()(
-                        circle_center.into_raw(),
-                        2.5,
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawSolidCircleFcn.unwrap()(
-                        transform.into_raw(),
-                        local_center.into_raw(),
-                        3.5,
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawSolidCapsuleFcn.unwrap()(
-                        p1.into_raw(),
-                        p2.into_raw(),
-                        4.5,
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawLineFcn.unwrap()(
-                        p1.into_raw(),
-                        p2.into_raw(),
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawTransformFcn.unwrap()(transform.into_raw(), context);
-                    dd.DrawPointFcn.unwrap()(p1.into_raw(), 5.5, color.into_raw(), context);
-                    dd.DrawStringFcn.unwrap()(
-                        p2.into_raw(),
-                        c"debug".as_ptr(),
-                        color.into_raw(),
-                        context,
-                    );
-                    dd.DrawBoundsFcn.unwrap()(bounds.into_raw(), color.into_raw(), context);
-                }
-            }
-            collector.finish();
-        }
-
-        assert!(!panic.has_panicked());
-        assert_eq!(commands.len(), 10);
-
-        let DebugDrawCmd::Polygon {
-            transform: actual_transform,
-            vertices: actual_vertices,
-            color: actual_color,
-        } = &commands[0]
-        else {
-            panic!("expected polygon command");
-        };
-        assert_position_eq(actual_transform.position(), transform.position());
-        assert_eq!(actual_vertices, &vertices);
-        assert_eq!(*actual_color, color);
-
-        let DebugDrawCmd::SolidPolygon {
-            transform: actual_transform,
-            vertices: actual_vertices,
-            radius,
-            color: actual_color,
-        } = &commands[1]
-        else {
-            panic!("expected solid polygon command");
-        };
-        assert_position_eq(actual_transform.position(), transform.position());
-        assert_eq!(actual_vertices, &vertices);
-        assert_eq!(*radius, 0.125);
-        assert_eq!(*actual_color, color);
-
-        let DebugDrawCmd::Circle {
-            center,
-            radius,
-            color: actual_color,
-        } = commands[2]
-        else {
-            panic!("expected circle command");
-        };
-        assert_position_eq(center, circle_center);
-        assert_eq!(radius, 2.5);
-        assert_eq!(actual_color, color);
-
-        let DebugDrawCmd::SolidCircle {
-            transform: actual_transform,
-            center,
-            radius,
-            color: actual_color,
-        } = commands[3]
-        else {
-            panic!("expected solid circle command");
-        };
-        assert_position_eq(actual_transform.position(), transform.position());
-        assert_eq!(center, local_center);
-        assert_eq!(radius, 3.5);
-        assert_eq!(actual_color, color);
-
-        let DebugDrawCmd::SolidCapsule {
-            p1: actual_p1,
-            p2: actual_p2,
-            radius,
-            color: actual_color,
-        } = commands[4]
-        else {
-            panic!("expected solid capsule command");
-        };
-        assert_position_eq(actual_p1, p1);
-        assert_position_eq(actual_p2, p2);
-        assert_eq!(radius, 4.5);
-        assert_eq!(actual_color, color);
-
-        let DebugDrawCmd::Segment {
-            p1: actual_p1,
-            p2: actual_p2,
-            color: actual_color,
-        } = commands[5]
-        else {
-            panic!("expected segment command");
-        };
-        assert_position_eq(actual_p1, p1);
-        assert_position_eq(actual_p2, p2);
-        assert_eq!(actual_color, color);
-
-        let DebugDrawCmd::Transform(actual_transform) = commands[6] else {
-            panic!("expected transform command");
-        };
-        assert_position_eq(actual_transform.position(), transform.position());
-
-        let DebugDrawCmd::Point {
-            p,
-            size,
-            color: actual_color,
-        } = commands[7]
-        else {
-            panic!("expected point command");
-        };
-        assert_position_eq(p, p1);
-        assert_eq!(size, 5.5);
-        assert_eq!(actual_color, color);
-
-        let DebugDrawCmd::String {
-            p,
-            ref s,
-            color: actual_color,
-        } = commands[8]
-        else {
-            panic!("expected string command");
-        };
-        assert_position_eq(p, p2);
-        assert_eq!(s, "debug");
-        assert_eq!(actual_color, color);
-
-        let DebugDrawCmd::Bounds {
-            bounds: actual_bounds,
-            color: actual_color,
-        } = commands[9]
-        else {
-            panic!("expected bounds command");
-        };
-        assert_eq!(actual_bounds, bounds);
-        assert_eq!(actual_color, color);
-    }
-
-    #[test]
-    fn options_and_callback_slots_match_box2d_32() {
-        let mut dd = unsafe { ffi::b2DefaultDebugDraw() };
-        install_debug_draw_callbacks(&mut dd);
-        let context = core::ptr::NonNull::<u8>::dangling().as_ptr().cast();
-        let bounds = Aabb::new([-11.0, -12.0], [13.0, 14.0]).unwrap();
-        let opts = DebugDrawOptions {
-            drawing_bounds: bounds,
-            force_scale: 2.25,
-            joint_scale: 3.5,
-            draw_contacts: true,
-            draw_anchor_a: false,
-            draw_shapes: true,
-            draw_chain_normals: false,
-            draw_joints: true,
-            draw_joint_extras: false,
-            draw_bounds: true,
-            draw_mass: false,
-            draw_body_names: true,
-            draw_graph_colors: false,
-            draw_contact_features: true,
-            draw_contact_normals: false,
-            draw_contact_forces: true,
-            draw_friction_forces: false,
-            draw_islands: true,
-        };
-        apply_debug_draw_options(&mut dd, opts, context);
-
-        assert!(dd.DrawPolygonFcn.is_some());
-        assert!(dd.DrawSolidPolygonFcn.is_some());
-        assert!(dd.DrawCircleFcn.is_some());
-        assert!(dd.DrawSolidCircleFcn.is_some());
-        assert!(dd.DrawSolidCapsuleFcn.is_some());
-        assert!(dd.DrawLineFcn.is_some());
-        assert!(dd.DrawTransformFcn.is_some());
-        assert!(dd.DrawPointFcn.is_some());
-        assert!(dd.DrawStringFcn.is_some());
-        assert!(dd.DrawBoundsFcn.is_some());
-        assert_eq!(Aabb::from_raw(dd.drawingBounds).unwrap(), bounds);
-        assert_eq!(dd.forceScale, 2.25);
-        assert_eq!(dd.jointScale, 3.5);
-        assert!(dd.drawContacts);
-        assert!(!dd.drawAnchorA);
-        assert!(dd.drawShapes);
-        assert!(!dd.drawChainNormals);
-        assert!(dd.drawJoints);
-        assert!(!dd.drawJointExtras);
-        assert!(dd.drawBounds);
-        assert!(!dd.drawMass);
-        assert!(dd.drawBodyNames);
-        assert!(!dd.drawGraphColors);
-        assert!(dd.drawContactFeatures);
-        assert!(!dd.drawContactNormals);
-        assert!(dd.drawContactForces);
-        assert!(!dd.drawFrictionForces);
-        assert!(dd.drawIslands);
-        assert_eq!(dd.context, context);
-    }
-
-    #[derive(Default)]
-    struct PolygonLengths(Vec<usize>);
-
-    impl DebugDraw for PolygonLengths {
-        fn draw_polygon(
-            &mut self,
-            _transform: WorldTransform,
-            vertices: &[Vec2],
-            _color: HexColor,
-        ) {
-            self.0.push(vertices.len());
-        }
-    }
-
-    #[test]
-    fn polygon_callback_fails_closed_on_an_invalid_native_buffer() {
-        let mut lengths = PolygonLengths::default();
-        let mut panic = crate::core::callback_state::PanicSlot::default();
-        let error = {
-            let drawer: &mut dyn DebugDraw = &mut lengths;
-            let mut adapter = SafeDebugDrawAdapter {
-                drawer,
-                operation: "test",
-                error: None,
-            };
-            {
-                let adapter: &mut dyn NativeDebugDraw = &mut adapter;
-                let mut ctx = test_context(adapter, &mut panic);
-                let context = core::ptr::from_mut(&mut ctx).cast::<core::ffi::c_void>();
-                let mut dd = unsafe { ffi::b2DefaultDebugDraw() };
-                install_debug_draw_callbacks(&mut dd);
-                let vertex = Vec2::new(1.0, 2.0).into_raw();
-
-                unsafe {
-                    dd.DrawPolygonFcn.unwrap()(
-                        WorldTransform::IDENTITY.into_raw(),
-                        core::ptr::null(),
-                        -1,
-                        HexColor::WHITE.into_raw(),
-                        context,
-                    );
-                    dd.DrawPolygonFcn.unwrap()(
-                        WorldTransform::IDENTITY.into_raw(),
-                        core::ptr::null(),
-                        0,
-                        HexColor::WHITE.into_raw(),
-                        context,
-                    );
-                    dd.DrawPolygonFcn.unwrap()(
-                        WorldTransform::IDENTITY.into_raw(),
-                        &vertex,
-                        1,
-                        HexColor::WHITE.into_raw(),
-                        context,
-                    );
-                }
-            }
-            adapter.error
-        };
-
-        assert!(!panic.has_panicked());
-        assert!(lengths.0.is_empty());
-        assert_eq!(
-            error,
-            Some(crate::Error::InvalidNativeOutput {
-                operation: "test",
-                output: "vertices",
-                constraint: "a non-negative bounded count and a non-null aligned pointer when non-empty",
-            })
-        );
-    }
-
-    #[test]
-    fn polygon_vertex_buffer_rejects_counts_above_the_box2d_limit() {
-        let mut visited = false;
-        let valid = unsafe {
-            with_ffi_debug_draw_vertices(
-                core::ptr::NonNull::<ffi::b2Vec2>::dangling().as_ptr(),
-                ffi::B2_MAX_POLYGON_VERTICES as i32 + 1,
-                |_| visited = true,
-            )
-        };
-
-        assert!(!valid);
-        assert!(!visited);
-    }
-
-    #[test]
-    fn debug_draw_context_rejects_null_and_misaligned_native_pointers() {
-        assert!(unsafe { native_debug_draw_context(core::ptr::null_mut()) }.is_none());
-        let misaligned =
-            core::ptr::without_provenance_mut::<core::ffi::c_void>(1).cast::<core::ffi::c_void>();
-        assert!(unsafe { native_debug_draw_context(misaligned) }.is_none());
-    }
-
-    #[test]
-    fn polygon_vertex_buffer_rejects_an_overflowing_address_range() {
-        let align_mask = core::mem::align_of::<ffi::b2Vec2>() - 1;
-        let pointer = core::ptr::without_provenance::<ffi::b2Vec2>(usize::MAX & !align_mask);
-        let mut visited = false;
-        let valid = unsafe {
-            with_ffi_debug_draw_vertices(pointer, 1, |_| {
-                visited = true;
-            })
-        };
-
-        assert!(!valid);
-        assert!(!visited);
-    }
-
-    #[test]
-    fn string_callback_fails_closed_on_a_null_native_pointer() {
-        #[derive(Default)]
-        struct CountDraws(usize);
-
-        impl DebugDraw for CountDraws {
-            fn draw_string(&mut self, _p: Position, _s: &str, _color: HexColor) {
+    fn a_draw_panic_skips_later_callbacks_and_drawing_recovers() {
+        struct PanickingDrawer(usize);
+        impl DebugDraw for PanickingDrawer {
+            fn draw_solid_polygon(&mut self, _: WorldTransform, _: &[Vec2], _: f32, _: HexColor) {
                 self.0 += 1;
+                panic_any(17_u8);
             }
 
-            fn draw_point(&mut self, _p: Position, _size: f32, _color: HexColor) {
+            fn draw_solid_circle(&mut self, _: WorldTransform, _: Vec2, _: f32, _: HexColor) {
                 self.0 += 1;
             }
         }
-
-        let mut draws = CountDraws::default();
-        let mut panic = crate::core::callback_state::PanicSlot::default();
-        let error = {
-            let drawer: &mut dyn DebugDraw = &mut draws;
-            let mut adapter = SafeDebugDrawAdapter {
-                drawer,
-                operation: "test",
-                error: None,
-            };
-            {
-                let adapter: &mut dyn NativeDebugDraw = &mut adapter;
-                let mut ctx = test_context(adapter, &mut panic);
-                let context = core::ptr::from_mut(&mut ctx).cast::<core::ffi::c_void>();
-                let mut dd = unsafe { ffi::b2DefaultDebugDraw() };
-                install_debug_draw_callbacks(&mut dd);
-
-                unsafe {
-                    dd.DrawStringFcn.unwrap()(
-                        Position::ZERO.into_raw(),
-                        core::ptr::null(),
-                        HexColor::WHITE.into_raw(),
-                        context,
-                    );
-                    dd.DrawPointFcn.unwrap()(
-                        Position::ZERO.into_raw(),
-                        1.0,
-                        HexColor::WHITE.into_raw(),
-                        context,
-                    );
-                }
-            }
-            adapter.error
-        };
-
-        assert!(!panic.has_panicked());
-        assert_eq!(draws.0, 0);
-        assert_eq!(
-            error,
-            Some(crate::Error::InvalidNativeOutput {
-                operation: "test",
-                output: "string",
-                constraint: "a non-null NUL-terminated string pointer",
-            })
-        );
-    }
-
-    #[derive(Default)]
-    struct PanicDraw {
-        point_calls: usize,
-    }
-
-    impl DebugDraw for PanicDraw {
-        fn draw_circle(&mut self, _center: Position, _radius: f32, _color: HexColor) {
-            panic!("debug draw panic");
-        }
-
-        fn draw_point(&mut self, _p: Position, _size: f32, _color: HexColor) {
-            self.point_calls += 1;
-        }
+        let world = scene(Position::ZERO);
+        let mut drawer = PanickingDrawer(0);
+        let options = DebugDrawOptions::default();
+        let err =
+            catch_unwind(AssertUnwindSafe(|| world.debug_draw(&mut drawer, options))).unwrap_err();
+        assert_eq!(*err.downcast::<u8>().unwrap(), 17);
+        assert_eq!(drawer.0, 1);
+        assert_eq!(world.debug_draw_collect(options).len(), 4);
     }
 
     #[test]
-    fn callback_panic_is_captured_before_returning_to_box2d() {
-        let mut drawer = PanicDraw::default();
-        let mut panic = crate::core::callback_state::PanicSlot::default();
-        {
-            let safe_drawer: &mut dyn DebugDraw = &mut drawer;
-            let mut adapter = SafeDebugDrawAdapter {
-                drawer: safe_drawer,
-                operation: "test",
-                error: None,
-            };
-            let adapter: &mut dyn NativeDebugDraw = &mut adapter;
-            let mut ctx = test_context(adapter, &mut panic);
-            let context = core::ptr::from_mut(&mut ctx).cast::<core::ffi::c_void>();
-            let mut dd = unsafe { ffi::b2DefaultDebugDraw() };
-            install_debug_draw_callbacks(&mut dd);
+    fn draw_callback_can_read_world_and_draw_another_world() {
+        struct Inspect<'a> {
+            world: &'a World,
+            other: &'a World,
+            shape: ShapeId,
+            calls: usize,
+        }
 
-            unsafe {
-                dd.DrawCircleFcn.unwrap()(
-                    Position::ZERO.into_raw(),
-                    1.0,
-                    HexColor::RED.into_raw(),
-                    context,
+        impl DebugDraw for Inspect<'_> {
+            fn draw_solid_circle(&mut self, _: WorldTransform, _: Vec2, _: f32, _: HexColor) {
+                assert!(self.world.is_shape_valid(self.shape));
+                let shape = self.world.shape(self.shape).unwrap();
+                assert_eq!(self.world.body(shape.body_id()).unwrap().name(), "marker");
+                assert_eq!(
+                    self.other
+                        .debug_draw_collect(DebugDrawOptions::default())
+                        .len(),
+                    4
                 );
-                dd.DrawPointFcn.unwrap()(
-                    Position::ZERO.into_raw(),
-                    1.0,
-                    HexColor::RED.into_raw(),
-                    context,
-                );
+                self.calls += 1;
             }
         }
 
-        assert!(panic.has_panicked());
-        assert_eq!(drawer.point_calls, 0);
+        let mut world = World::default();
+        let marker = world.create_body(BodyDef::static_body().name("marker"));
+        let shape = world
+            .create_circle_shape(marker, ShapeDef::default(), Circle::unit(1.0))
+            .unwrap();
+        let other = scene(Position::ZERO);
+        let mut drawer = Inspect {
+            world: &world,
+            other: &other,
+            shape,
+            calls: 0,
+        };
+        world.debug_draw(&mut drawer, DebugDrawOptions::default());
+        assert_eq!(drawer.calls, 1);
+    }
+
+    #[test]
+    fn nested_draw_of_same_world_panics_and_resets_the_draw_guard() {
+        struct NestedDraw<'a>(&'a World);
+
+        impl DebugDraw for NestedDraw<'_> {
+            fn draw_solid_polygon(&mut self, _: WorldTransform, _: &[Vec2], _: f32, _: HexColor) {
+                let _ = self.0.debug_draw_collect(DebugDrawOptions::default());
+            }
+        }
+
+        let world = scene(Position::ZERO);
+        let options = DebugDrawOptions::default();
+        let error = catch_unwind(AssertUnwindSafe(|| {
+            world.debug_draw(&mut NestedDraw(&world), options)
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<&str>(),
+            Some(&"nested debug drawing on the same World is not supported")
+        );
+        assert_eq!(world.debug_draw_collect(options).len(), 4);
+    }
+
+    #[test]
+    fn invalid_draw_scales_are_rejected_without_leaving_draw_active() {
+        let world = scene(Position::ZERO);
+        let options = DebugDrawOptions::default();
+        for invalid in [options.force_scale(f32::NAN), options.joint_scale(-1.0)] {
+            assert!(catch_unwind(AssertUnwindSafe(|| world.debug_draw_collect(invalid))).is_err());
+        }
+        assert_eq!(world.debug_draw_collect(options).len(), 4);
+    }
+
+    #[test]
+    fn mover_and_pogo_disable_joint_extras_until_destroyed() {
+        let mut world = scene(Position::ZERO);
+        let anchor = world.create_body(BodyDef::static_body());
+        let actor = world.create_body(BodyDef::dynamic().position([2.0, 0.0]));
+        let base = JointBase::new(anchor, actor);
+        let options = DebugDrawOptions::default().joints(true).joint_extras(true);
+        let extras = world.debug_draw_collect(options);
+        let mover = world.create_mover_joint(MoverJointDef::new(base)).unwrap();
+        let pogo = world.create_pogo_joint(PogoJointDef::new(base)).unwrap();
+        assert_eq!(
+            world.debug_draw_collect(options),
+            world.debug_draw_collect(options.joint_extras(false))
+        );
+        assert!(world.destroy_joint(mover));
+        assert_eq!(world.joints_without_draw_extras, [pogo]);
+        assert!(world.destroy_body(actor));
+        assert!(world.joints_without_draw_extras.is_empty());
+        assert_eq!(world.debug_draw_collect(options), extras);
+    }
+
+    #[cfg(feature = "double-precision")]
+    #[test]
+    fn draw_preserves_fractional_positions_far_from_the_origin() {
+        let origin = Position::new(10_000_000.25, 10_000_000.25);
+        let world = scene(origin);
+        let commands = world.debug_draw_collect(DebugDrawOptions::default());
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::SolidCircle { transform, .. } if transform.p == origin + 5.0 * Vec2::X
+        )));
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            DebugDrawCmd::SolidCapsule { p2, .. } if *p2 == origin + Vec2::new(5.0, 0.5)
+        )));
     }
 }

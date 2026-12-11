@@ -1,195 +1,31 @@
-use crate::types::{JointId, Position};
-use crate::world::World;
-use boxdd_sys::ffi;
-
-use super::JointBase;
-use crate::error::Result;
-
-// Weld joint
-#[derive(Clone, Debug)]
-/// Weld joint definition (maps to `b2WeldJointDef`). Rigidly attaches two
-/// bodies at an anchor with optional soft-constraint tuning.
-pub struct WeldJointDef {
-    base: JointBase,
-    linear_hertz: f32,
-    angular_hertz: f32,
-    linear_damping_ratio: f32,
-    angular_damping_ratio: f32,
-}
-
-impl WeldJointDef {
-    pub fn new(base: JointBase) -> Self {
-        let raw: ffi::b2WeldJointDef = crate::core::native_defaults::weld_joint_def(base.to_raw());
-        Self {
-            base,
-            linear_hertz: raw.linearHertz,
-            angular_hertz: raw.angularHertz,
-            linear_damping_ratio: raw.linearDampingRatio,
-            angular_damping_ratio: raw.angularDampingRatio,
-        }
-    }
-
-    #[inline]
-    pub fn base(&self) -> &JointBase {
-        &self.base
-    }
-
-    #[inline]
-    pub(crate) fn base_mut(&mut self) -> &mut JointBase {
-        &mut self.base
-    }
-
-    #[inline]
-    pub(crate) fn to_raw(&self) -> ffi::b2WeldJointDef {
-        let mut raw: ffi::b2WeldJointDef =
-            crate::core::native_defaults::weld_joint_def(self.base.to_raw());
-        raw.linearHertz = self.linear_hertz;
-        raw.angularHertz = self.angular_hertz;
-        raw.linearDampingRatio = self.linear_damping_ratio;
-        raw.angularDampingRatio = self.angular_damping_ratio;
-        raw
-    }
-
-    #[inline]
-    pub fn configured_linear_hertz(&self) -> f32 {
-        self.linear_hertz
-    }
-
-    #[inline]
-    pub fn configured_angular_hertz(&self) -> f32 {
-        self.angular_hertz
-    }
-
-    #[inline]
-    pub fn configured_linear_damping_ratio(&self) -> f32 {
-        self.linear_damping_ratio
-    }
-
-    #[inline]
-    pub fn configured_angular_damping_ratio(&self) -> f32 {
-        self.angular_damping_ratio
-    }
-
-    #[inline]
-    pub fn validate(&self) -> Result<()> {
-        super::check_weld_joint_def_valid(self)
-    }
-
-    /// Linear stiffness (Hz) for weld constraint.
-    pub fn linear_hertz(mut self, v: f32) -> Self {
-        self.linear_hertz = v;
-        self
-    }
-    /// Angular stiffness (Hz) for weld constraint.
-    pub fn angular_hertz(mut self, v: f32) -> Self {
-        self.angular_hertz = v;
-        self
-    }
-    /// Linear damping ratio \[0,1].
-    pub fn linear_damping_ratio(mut self, v: f32) -> Self {
-        self.linear_damping_ratio = v;
-        self
-    }
-    /// Angular damping ratio \[0,1].
-    pub fn angular_damping_ratio(mut self, v: f32) -> Self {
-        self.angular_damping_ratio = v;
-        self
+joint_definition! {
+    /// Hold two bodies together with independently tunable linear and angular stiffness.
+    WeldJointDef(b2WeldJointDef, b2DefaultWeldJointDef);
+    create_weld_joint => b2CreateWeldJoint;
+    axis;
+    {
+        /// Linear stiffness in hertz. Zero gives maximum stiffness.
+        linear_hertz: hertz => linearHertz,
+        /// Angular stiffness in hertz. Zero gives maximum stiffness.
+        angular_hertz: hertz => angularHertz,
+        linear_damping_ratio: damping => linearDampingRatio,
+        angular_damping_ratio: damping => angularDampingRatio,
     }
 }
 
-// Weld joint convenience builder
-/// Fluent builder for weld joints using a world anchor.
-pub struct WeldJointBuilder<'w> {
-    pub(crate) world: &'w mut World,
-    pub(crate) anchor_world: Option<Position>,
-    pub(crate) def: WeldJointDef,
-}
-
-impl<'w> WeldJointBuilder<'w> {
-    /// Set world-space anchor (defaults to body A position).
-    pub fn anchor_world<V: Into<Position>>(mut self, a: V) -> Self {
-        self.anchor_world = Some(a.into());
-        self
+typed_joint! {
+    Weld, WeldJointRef, WeldJointMut, as_weld;
+    weld_joint, weld_joint_mut;
+    get {
+        linear_hertz() -> f32 = b2WeldJoint_GetLinearHertz;
+        linear_damping_ratio() -> f32 = b2WeldJoint_GetLinearDampingRatio;
+        angular_hertz() -> f32 = b2WeldJoint_GetAngularHertz;
+        angular_damping_ratio() -> f32 = b2WeldJoint_GetAngularDampingRatio;
     }
-    pub fn linear_stiffness(mut self, hertz: f32, damping_ratio: f32) -> Self {
-        self.def = self
-            .def
-            .linear_hertz(hertz)
-            .linear_damping_ratio(damping_ratio);
-        self
-    }
-    pub fn angular_stiffness(mut self, hertz: f32, damping_ratio: f32) -> Self {
-        self.def = self
-            .def
-            .angular_hertz(hertz)
-            .angular_damping_ratio(damping_ratio);
-        self
-    }
-    pub fn with_stiffness(
-        mut self,
-        linear_hz: f32,
-        linear_dr: f32,
-        angular_hz: f32,
-        angular_dr: f32,
-    ) -> Self {
-        self = self.linear_stiffness(linear_hz, linear_dr);
-        self = self.angular_stiffness(angular_hz, angular_dr);
-        self
-    }
-    pub fn collide_connected(mut self, flag: bool) -> Self {
-        let base = *self.def.base();
-        *self.def.base_mut() = base.with_collide_connected(flag);
-        self
-    }
-
-    fn configure_local_frames(&mut self) -> Result<()> {
-        crate::core::callback_state::check_not_in_callback()?;
-        super::creation::check_joint_target_identity(self.world, self.def.base())?;
-        self.def.validate()?;
-        if let Some(anchor) = self.anchor_world {
-            super::validation::check_joint_position(
-                anchor,
-                "WeldJointBuilder::build",
-                "anchor_world",
-            )?;
-        }
-        super::creation::check_joint_target_native(self.world, self.def.base())?;
-
-        let body_a = self.def.base().body_a_id();
-        let body_b = self.def.base().body_b_id();
-
-        let ta = super::read_native_body_world_transform(
-            "WeldJointBuilder::build",
-            "body_a_transform",
-            body_a,
-        )?;
-        let tb = super::read_native_body_world_transform(
-            "WeldJointBuilder::build",
-            "body_b_transform",
-            body_b,
-        )?;
-        let anchor = self.anchor_world.unwrap_or_else(|| ta.position());
-        let la = super::base_def::checked_world_to_local_point(
-            "WeldJointBuilder::build",
-            "anchor_world",
-            ta,
-            anchor,
-        )?;
-        let lb = super::base_def::checked_world_to_local_point(
-            "WeldJointBuilder::build",
-            "anchor_world",
-            tb,
-            anchor,
-        )?;
-        self.def.base_mut().set_local_frames(
-            crate::Transform::from_pos_angle(la, 0.0)?,
-            crate::Transform::from_pos_angle(lb, 0.0)?,
-        );
-        Ok(())
-    }
-
-    pub fn build(mut self) -> Result<JointId> {
-        self.configure_local_frames()?;
-        self.world.create_weld_joint(&self.def)
+    set {
+        set_linear_hertz(hertz: hertz) = b2WeldJoint_SetLinearHertz;
+        set_linear_damping_ratio(ratio: damping) = b2WeldJoint_SetLinearDampingRatio;
+        set_angular_hertz(hertz: hertz) = b2WeldJoint_SetAngularHertz;
+        set_angular_damping_ratio(ratio: damping) = b2WeldJoint_SetAngularDampingRatio;
     }
 }
