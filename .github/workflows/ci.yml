@@ -47,6 +47,10 @@ jobs:
       - name: ABI probe, abi-ctest, nextest, panic-abort and precision contract
         run: cargo run -p xtask -- verify --native
 
+      - name: Release validation with the scalar solver
+        if: runner.os == 'Linux'
+        run: cargo nextest run --locked --release -p boxdd-sys --features validate,disable-simd
+
   lint:
     name: Format, lint and API inventory
     runs-on: ubuntu-latest
@@ -79,6 +83,30 @@ jobs:
           cargo test -p xtask
           cargo run -p xtask -- api-inventory --check
 
+      - name: Check the locked workspace
+        run: cargo check --locked --workspace
+
+      - name: Build docs as docs.rs
+        env:
+          DOCS_RS: '1'
+        run: cargo doc --locked --no-deps --workspace
+
+      - name: Check boxdd-sys package contents
+        shell: bash
+        run: |
+          actual=$(cargo package --locked --list -p boxdd-sys)
+          expected=$(
+            git ls-files -- boxdd-sys/wasm-shim | sed 's|^boxdd-sys/||'
+            git -C boxdd-sys/third-party/box2d ls-files -- 'include/*.h' 'src/*.c' 'src/*.h' 'src/*.inl' |
+              sed 's|^|third-party/box2d/|'
+          )
+          missing=$(comm -23 <(sort <<< "$expected") <(sort <<< "$actual"))
+          if [[ -n "$missing" ]]; then
+            printf 'Missing from the boxdd-sys package:\n%s\n' "$missing" >&2
+            exit 1
+          fi
+          cargo package --locked --no-verify -p boxdd-sys
+
   wasm:
     name: Zero-import WASM (single and double)
     runs-on: ubuntu-latest
@@ -93,10 +121,10 @@ jobs:
       - name: Install Rust target
         run: rustup target add wasm32-unknown-unknown
 
-      - name: Install Clang
+      - name: Install Clang and libclang
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libclang-dev
 
       - name: Install Node.js
         uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
@@ -112,6 +140,13 @@ jobs:
         run: |
           cargo check --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd
           cargo check --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd --features double-precision
+
+      - name: Check WASM bindgen in both precisions
+        env:
+          CC_wasm32_unknown_unknown: clang
+        run: |
+          cargo check --target wasm32-unknown-unknown -p boxdd-sys --features bindgen
+          cargo check --target wasm32-unknown-unknown -p boxdd-sys --features bindgen,double-precision
 
       - name: Run both WebAssembly modules in Node
         env:

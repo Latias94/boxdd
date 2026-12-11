@@ -9,5 +9,5 @@ const imports = WebAssembly.Module.imports(module);
 assert.equal(imports.length, 0, `Unexpected imports: ${JSON.stringify(imports)}`);
 
 const instance = await WebAssembly.instantiate(module, {});
-assert.equal(instance.exports.wasm_smoke_test(), 0);
-console.log(`WASM ${precision}: imports = ${imports.length}; stepping, casts, overlap, debug draw, pre-solve and tree callbacks passed`);
+assert.equal(instance.exports.wasm_smoke_test(precision === 'double' ? 1 : 0), 0);
+console.log(`WASM ${precision}: imports = ${imports.length}; precision, stepping, chains, buoyancy, casts, overlap, debug draw, pre-solve and tree callbacks passed`);

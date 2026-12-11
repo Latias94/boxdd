@@ -76,6 +76,137 @@ static void emit_float(char* buf, size_t size, size_t* pos, double value, int pr
     }
 }
 
+// A binary64 significand times 5^1074 fits in 86 base-10^9 limbs.
+enum { decimal_limbs = 86, decimal_buffer_size = decimal_limbs * 9 + 1 };
+
+static int exact_decimal(double value, char* digits, int* exponent) {
+    uint64_t bits;
+    __builtin_memcpy(&bits, &value, sizeof(bits));
+    int biased_exponent = (int)((bits >> 52) & 0x7ff);
+    uint64_t significand = bits & ((UINT64_C(1) << 52) - 1);
+    if (biased_exponent != 0) {
+        significand |= UINT64_C(1) << 52;
+    }
+    int binary_exponent = (biased_exponent == 0 ? 1 : biased_exponent) - 1075;
+
+    const uint32_t base = 1000000000;
+    uint32_t limbs[decimal_limbs];
+    int count = 0;
+    do {
+        limbs[count++] = (uint32_t)(significand % base);
+        significand /= base;
+    } while (significand != 0);
+
+    // Multiply by 2 for positive binary exponents. For negative exponents, use 5 and
+    // shift the decimal point to divide by 10 for each factor.
+    int decimal_shift = binary_exponent < 0 ? -binary_exponent : 0;
+    uint32_t factor = binary_exponent < 0 ? 5 : 2;
+    int max_batch = binary_exponent < 0 ? 12 : 29;
+    int remaining = binary_exponent < 0 ? decimal_shift : binary_exponent;
+    while (remaining > 0) {
+        int batch = remaining < max_batch ? remaining : max_batch;
+        uint32_t multiplier = 1;
+        for (int i = 0; i < batch; ++i) {
+            multiplier *= factor;
+        }
+        uint64_t carry = 0;
+        for (int i = 0; i < count; ++i) {
+            uint64_t product = (uint64_t)limbs[i] * multiplier + carry;
+            limbs[i] = (uint32_t)(product % base);
+            carry = product / base;
+        }
+        if (carry != 0) {
+            limbs[count++] = (uint32_t)carry;
+        }
+        remaining -= batch;
+    }
+
+    size_t len = 0;
+    emit_uint(digits, decimal_buffer_size, &len, limbs[count - 1], 10, false, 0, false);
+    for (int i = count - 2; i >= 0; --i) {
+        emit_uint(digits, decimal_buffer_size, &len, limbs[i], 10, false, 9, true);
+    }
+    *exponent = (int)len - 1 - decimal_shift;
+    return (int)len;
+}
+
+static void round_significant_digits(char* digits, int len, int precision, int* exponent) {
+    bool round_up = digits[precision] > '5';
+    if (digits[precision] == '5') {
+        // Halfway cases round to the nearest even digit.
+        round_up = (digits[precision - 1] - '0') % 2 != 0;
+        for (int i = precision + 1; i < len && !round_up; ++i) {
+            round_up = digits[i] != '0';
+        }
+    }
+    if (!round_up) {
+        return;
+    }
+    int i = precision - 1;
+    while (i >= 0 && digits[i] == '9') {
+        digits[i--] = '0';
+    }
+    if (i >= 0) {
+        ++digits[i];
+    } else {
+        digits[0] = '1';
+        ++*exponent;
+    }
+}
+
+static void emit_general(char* buf, size_t size, size_t* pos, double value, int precision, bool upper) {
+    if (__builtin_isnan(value)) {
+        emit_str(buf, size, pos, upper ? "NAN" : "nan", -1);
+        return;
+    }
+    if (__builtin_signbit(value)) {
+        emit_char(buf, size, pos, '-');
+        value = -value;
+    }
+    if (__builtin_isinf(value)) {
+        emit_str(buf, size, pos, upper ? "INF" : "inf", -1);
+        return;
+    }
+    if (value == 0.0) {
+        emit_char(buf, size, pos, '0');
+        return;
+    }
+    if (precision <= 0) {
+        precision = precision < 0 ? 6 : 1;
+    }
+
+    char digits[decimal_buffer_size];
+    int exponent;
+    int len = exact_decimal(value, digits, &exponent);
+    if (len > precision) {
+        round_significant_digits(digits, len, precision, &exponent);
+        len = precision;
+    }
+    while (len > 1 && digits[len - 1] == '0') {
+        --len;
+    }
+
+    bool scientific = exponent < -4 || exponent >= precision;
+    int point = scientific ? 1 : exponent + 1;
+    int start = point < 0 ? point : 0;
+    int end = point > len ? point : len;
+    if (point <= 0) {
+        emit_char(buf, size, pos, '0');
+    }
+    for (int i = start; i < end; ++i) {
+        if (i == point) {
+            emit_char(buf, size, pos, '.');
+        }
+        emit_char(buf, size, pos, i >= 0 && i < len ? digits[i] : '0');
+    }
+    if (scientific) {
+        emit_char(buf, size, pos, upper ? 'E' : 'e');
+        emit_char(buf, size, pos, exponent < 0 ? '-' : '+');
+        uint64_t magnitude = (uint64_t)(exponent < 0 ? -exponent : exponent);
+        emit_uint(buf, size, pos, magnitude, 10, false, 2, true);
+    }
+}
+
 int boxdd_wasm_vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
     size_t pos = 0;
     if (!fmt) {
@@ -154,11 +285,15 @@ int boxdd_wasm_vsnprintf(char* buf, size_t size, const char* fmt, va_list ap) {
                 emit_uint(buf, size, &pos, v, 16, *p == 'X', width, zero_pad);
                 break;
             }
-            case 'f':
+            case 'f': {
+                double v = va_arg(ap, double);
+                emit_float(buf, size, &pos, v, precision);
+                break;
+            }
             case 'g':
             case 'G': {
                 double v = va_arg(ap, double);
-                emit_float(buf, size, &pos, v, precision);
+                emit_general(buf, size, &pos, v, precision, *p == 'G');
                 break;
             }
             case 'c': {

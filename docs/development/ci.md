@@ -19,4 +19,4 @@ cargo test -p xtask
 cargo run -p xtask -- api-inventory --check
 ```
 
-CI runs the native suite on Linux, macOS, and Windows. Linux also runs formatting, Clippy, the inventory check, and the Node smoke test. Pages deploys `docs/pages` directly. [CI workflow](../../.github/workflows/ci.yml) · [Pages workflow](../../.github/workflows/pages.yml)
+CI runs the native suite on Linux, macOS, and Windows. Linux also tests release validation with the scalar solver, checks both sets of bindings against the API inventory, and verifies that the package includes the vendored C sources, headers, and Wasm shim. The Linux jobs run formatting, Clippy, the locked workspace and docs.rs checks, and both the Wasm bindgen and Node smoke tests. Pages deploys `docs/pages` directly. [CI workflow](../../.github/workflows/ci.yml) · [Pages workflow](../../.github/workflows/pages.yml)

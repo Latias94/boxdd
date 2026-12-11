@@ -93,7 +93,14 @@ fn generate_ctest(
         .header("box2d/box2d.h")
         .include(public_include)
         .edition(2024)
-        .skip_const(|_| true)
+        .skip_const(|constant| constant.ident().starts_with("B2_"))
+        .rename_constant(|constant| {
+            // Bindgen prefixes each C enum value with its enum type name.
+            constant
+                .ident()
+                .split_once('_')
+                .map(|(_, name)| name.to_owned())
+        })
         .skip_struct(|struct_| {
             matches!(
                 struct_.ident(),

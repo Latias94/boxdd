@@ -9,7 +9,4 @@ mod wasm_libc;
 
 pub mod ffi;
 
-pub use precision::{
-    ABI_PRECISION, ActivePrecision, DoublePrecision, IS_DOUBLE_PRECISION, Precision,
-    SinglePrecision,
-};
+pub use precision::{ABI_PRECISION, IS_DOUBLE_PRECISION, Precision};

@@ -17,13 +17,14 @@ pub fn wasm(root: &Path) -> Result {
         build
             .args([
                 "build",
+                "--locked",
                 "--release",
                 "--target",
                 WASM_TARGET,
                 "-p",
                 "boxdd-wasm-smoke",
+                "--target-dir",
             ])
-            .arg("--target-dir")
             .arg(&target_dir);
         if precision == "double" {
             build.args(["--features", FEATURE]);
@@ -136,7 +137,14 @@ fn precision_contract(root: &Path) -> Result {
     for (label, feature, cflags, diagnostic_file) in cases {
         let mut check = cargo(root);
         check
-            .args(["check", "--quiet", "--color", "never", "--manifest-path"])
+            .args([
+                "check",
+                "--locked",
+                "--quiet",
+                "--color",
+                "never",
+                "--manifest-path",
+            ])
             .arg(&manifest)
             .args(["--target-dir"])
             .arg(&target_dir)

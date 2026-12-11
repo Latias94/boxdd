@@ -4,24 +4,31 @@ use std::sync::{
 };
 
 use boxdd::{
-    Aabb, BodyDef, CastControl, Circle, DebugDrawCmd, DebugDrawOptions, DebugDrawRecorder,
-    DynamicTree, Polygon, Position, QueryFilter, ShapeDef, World,
+    Aabb, BodyDef, CastControl, ChainDef, Circle, DebugDrawCmd, DebugDrawOptions,
+    DebugDrawRecorder, DynamicTree, Polygon, Position, QueryFilter, ShapeDef, Vec2, WeldJointDef,
+    World,
 };
 
 const TIME_STEP: f32 = 1.0 / 60.0;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn wasm_smoke_test() -> i32 {
-    assert_eq!(
-        boxdd::is_double_precision(),
-        cfg!(feature = "double-precision")
-    );
+pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
+    let expected_double = expected_double != 0;
+    assert_eq!(boxdd::is_double_precision(), expected_double);
+    assert_eq!(cfg!(feature = "double-precision"), expected_double);
 
     let mut world = World::default();
     let floor = world.create_body(BodyDef::static_body());
     let floor_shape = world
         .create_polygon_shape(floor, ShapeDef::default(), Polygon::box_(4.0, 0.5))
         .expect("static floor shape");
+    let chain = world
+        .create_chain(
+            floor,
+            ChainDef::new([[6.0, -1.0], [8.0, -1.0], [8.0, 1.0], [6.0, 1.0]]).is_loop(true),
+        )
+        .expect("static chain");
+    assert_eq!(world.chain(chain).expect("live chain").segment_count(), 4);
     let body = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 3.0)));
     let circle = world
         .create_circle_shape(
@@ -87,14 +94,63 @@ pub extern "C" fn wasm_smoke_test() -> i32 {
     });
     assert!(overlap_called, "overlap callback did not find the circle");
 
-    let mut recorder = DebugDrawRecorder::new();
-    world.debug_draw(&mut recorder, DebugDrawOptions::default());
+    world
+        .shape_mut(circle)
+        .expect("dynamic circle shape")
+        .apply_buoyancy(
+            Vec2::Y,
+            Position::new(0.0, 2.0),
+            4.0,
+            Vec2::ZERO,
+            0.0,
+            0.0,
+            true,
+        );
+    world.step(TIME_STEP, 4);
     assert!(
-        recorder.into_commands().iter().any(|command| matches!(
+        world.body(body).expect("dynamic body").linear_velocity().y > 0.0,
+        "buoyancy did not lift the submerged circle"
+    );
+
+    let anchor = Position::new(-8.0, 2.0);
+    let joint_body = world.create_body(BodyDef::dynamic().position(anchor).gravity_scale(0.0));
+    world
+        .create_circle_shape(joint_body, ShapeDef::default(), Circle::unit(0.25))
+        .expect("joint body shape");
+    let weld = WeldJointDef::from_world_anchor(&world, floor, joint_body, anchor)
+        .expect("weld joint definition");
+    world.create_weld_joint(weld).expect("weld joint");
+    world
+        .body_mut(joint_body)
+        .expect("joint body")
+        .apply_force_to_center([0.001, 0.0], true);
+    world.step(TIME_STEP, 4);
+
+    let mut recorder = DebugDrawRecorder::new();
+    world.debug_draw(
+        &mut recorder,
+        DebugDrawOptions::default().joints(true).joint_extras(true),
+    );
+    assert!(
+        recorder.commands.iter().any(|command| matches!(
             command,
             DebugDrawCmd::SolidCircle { radius, .. } if *radius == 0.5
         )),
         "debug draw callback did not draw the circle"
+    );
+    let label = recorder
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            DebugDrawCmd::String { text, .. } => text.strip_prefix("f = ["),
+            _ => None,
+        })
+        .expect("debug draw joint force label");
+    let (force_x, _) = label.split_once(',').expect("joint force components");
+    let force_x: f32 = force_x.parse().expect("numeric joint force");
+    assert!(
+        (-0.0011..-0.0009).contains(&force_x),
+        "joint force label lost significant digits: {label}"
     );
 
     let mut tree = DynamicTree::new(16);

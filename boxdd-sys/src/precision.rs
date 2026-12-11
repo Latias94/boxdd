@@ -29,22 +29,6 @@ impl Precision {
     }
 }
 
-/// Marker type for the single-precision native ABI.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct SinglePrecision;
-
-/// Marker type for the double-precision native ABI.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct DoublePrecision;
-
-/// Marker type for the native ABI selected by this crate build.
-#[cfg(not(feature = "double-precision"))]
-pub type ActivePrecision = SinglePrecision;
-
-/// Marker type for the native ABI selected by this crate build.
-#[cfg(feature = "double-precision")]
-pub type ActivePrecision = DoublePrecision;
-
 /// Compile-time identity of the selected native ABI.
 pub const ABI_PRECISION: Precision = Precision::ACTIVE;
 

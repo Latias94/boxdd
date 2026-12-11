@@ -72,6 +72,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=BOX2D_LIB_DIR");
     println!("cargo:rerun-if-env-changed=BOXDD_SYS_WRITE_BINDINGS");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-changed={}", box2d_include.display());
     println!("cargo:rerun-if-changed={}", box2d_src.display());
 
@@ -136,11 +137,17 @@ fn main() {
         if disable_simd {
             build.define("BOX2D_DISABLE_SIMD", Some("1"));
         }
-        if validate {
-            build.define("BOX2D_VALIDATE", Some("1"));
-        }
-
         let compiler = build.get_compiler();
+        if validate {
+            build
+                .define("BOX2D_VALIDATE", Some("1"))
+                .define("B2_ENABLE_ASSERT", Some("1"))
+                .flag_if_supported(if compiler.is_like_msvc() {
+                    "/UNDEBUG"
+                } else {
+                    "-UNDEBUG"
+                });
+        }
         if compiler.is_like_msvc() {
             build.flag("/std:c17");
             if compiler.is_like_clang_cl() {
@@ -224,6 +231,7 @@ fn reject_precision_macro_overrides(target: &str) {
         "CFLAGS",
         "CPPFLAGS",
         "CL",
+        "_CL_",
         "HOST_CFLAGS",
         "TARGET_CFLAGS",
         "BINDGEN_EXTRA_CLANG_ARGS",
@@ -260,8 +268,17 @@ fn resolve_bindings(
 
     #[cfg(feature = "bindgen")]
     {
-        let generated = generate_bindings(box2d_include, target, double_precision);
-        if env::var_os("BOXDD_SYS_WRITE_BINDINGS").is_some() {
+        let write_bindings = env::var_os("BOXDD_SYS_WRITE_BINDINGS").is_some();
+        let generated = generate_bindings(
+            box2d_include,
+            &manifest_dir.join("wasm-shim"),
+            target,
+            double_precision,
+            write_bindings,
+        );
+        if write_bindings
+            && std::fs::read(&pregenerated).as_deref().ok() != Some(generated.as_bytes())
+        {
             std::fs::write(&pregenerated, &generated)
                 .expect("failed to write pregenerated bindings");
         }
@@ -327,13 +344,25 @@ impl bindgen::callbacks::ParseCallbacks for DocCommentCallbacks {
 }
 
 #[cfg(feature = "bindgen")]
-fn generate_bindings(box2d_include: &Path, target: &str, double_precision: bool) -> String {
+fn generate_bindings(
+    box2d_include: &Path,
+    wasm_shim_dir: &Path,
+    target: &str,
+    double_precision: bool,
+    canonical: bool,
+) -> String {
     let header = box2d_include.join("box2d").join("box2d.h");
+    // Keep the checked-in enum aliases consistent across hosts, including MSVC.
+    let clang_target = if canonical {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        target
+    };
     let mut builder = bindgen::Builder::default()
         .header(header.to_string_lossy())
         .parse_callbacks(Box::new(DocCommentCallbacks))
         .clang_args(["-x", "c", "-std=c17"])
-        .clang_arg(format!("--target={target}"))
+        .clang_arg(format!("--target={clang_target}"))
         .clang_arg(format!("-I{}", box2d_include.display()))
         .allowlist_function("b2.*")
         .allowlist_type("b2.*")
@@ -341,6 +370,16 @@ fn generate_bindings(box2d_include: &Path, target: &str, double_precision: bool)
         .blocklist_var("^B2_DEFAULT_MASK_BITS$")
         .blocklist_var("^B2_ENABLE_VALIDATION$")
         .layout_tests(false);
+
+    if canonical || target == "wasm32-unknown-unknown" {
+        builder = builder
+            .clang_arg("-nostdlibinc")
+            .clang_arg(format!("-I{}", wasm_shim_dir.display()));
+    }
+    if clang_target == "wasm32-unknown-unknown" {
+        // Bindgen skips functions with Wasm Clang's default hidden visibility.
+        builder = builder.clang_arg("-fvisibility=default");
+    }
 
     if double_precision {
         builder = builder.clang_arg("-DBOX2D_DOUBLE_PRECISION=1");
@@ -364,12 +403,20 @@ fn generate_bindings(box2d_include: &Path, target: &str, double_precision: bool)
 /// `linking` sections so `wasm32-unknown-unknown` links cleanly on macOS/Linux/Windows without
 /// requiring `llvm-ar` (macOS BSD `ar`/`ranlib` cannot index Wasm objects).
 fn write_wasm_gnu_archive(archive_path: &Path, objects: &[PathBuf]) -> std::io::Result<()> {
-    use std::io::Write as _;
+    use std::io::{Error, ErrorKind, Write as _};
 
     let mut members: Vec<(String, Vec<u8>, Vec<String>)> = Vec::with_capacity(objects.len());
     for (idx, obj_path) in objects.iter().enumerate() {
         let bytes = std::fs::read(obj_path)?;
-        let syms = extract_wasm_defined_symbols(&bytes);
+        let syms = extract_wasm_defined_symbols(&bytes).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "expected a relocatable WebAssembly object with valid linking metadata at {}. Check the C compiler and disable C LTO",
+                    obj_path.display()
+                ),
+            )
+        })?;
         // Keep short unique member names (< 16 bytes) so no `//` long-name table is needed.
         let name = format!("m{idx:03}.o/");
         members.push((name, bytes, syms));
@@ -396,7 +443,7 @@ fn write_wasm_gnu_archive(archive_path: &Path, objects: &[PathBuf]) -> std::io::
     let mut member_offsets = Vec::with_capacity(members.len());
     let mut cursor = 8 + sym_member_total_len;
     for (_, bytes, _) in &members {
-        member_offsets.push(cursor as u32);
+        member_offsets.push(u32::try_from(cursor).map_err(Error::other)?);
         cursor += 60 + bytes.len() + (bytes.len() & 1);
     }
 
@@ -409,7 +456,11 @@ fn write_wasm_gnu_archive(archive_path: &Path, objects: &[PathBuf]) -> std::io::
             "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`",
             "/", "0", "0", "0", "0", sym_member_payload_len
         )?;
-        out.extend_from_slice(&(sym_count as u32).to_be_bytes());
+        out.extend_from_slice(
+            &u32::try_from(sym_count)
+                .map_err(Error::other)?
+                .to_be_bytes(),
+        );
         for (i, (_, _, syms)) in members.iter().enumerate() {
             let offset_be = member_offsets[i].to_be_bytes();
             for _ in syms {
@@ -447,133 +498,112 @@ fn write_wasm_gnu_archive(archive_path: &Path, objects: &[PathBuf]) -> std::io::
     std::fs::write(archive_path, out)
 }
 
-fn extract_wasm_defined_symbols(wasm: &[u8]) -> Vec<String> {
-    fn read_u32_leb(data: &[u8], pos: &mut usize) -> Option<u32> {
-        let mut result = 0u32;
-        let mut shift = 0u32;
-        loop {
-            let b = *data.get(*pos)?;
-            *pos += 1;
-            result |= u32::from(b & 0x7f) << shift;
-            if b & 0x80 == 0 {
-                return Some(result);
-            }
-            shift += 7;
-            if shift >= 35 {
-                return None;
+fn extract_wasm_defined_symbols(wasm: &[u8]) -> Option<Vec<String>> {
+    let mut wasm = wasm.strip_prefix(b"\0asm\x01\0\0\0")?;
+    let mut found_linking = false;
+    let mut symbols = None;
+    while let Some((&id, rest)) = wasm.split_first() {
+        wasm = rest;
+        let mut section = read_wasm_payload(&mut wasm)?;
+        if id != 0 || read_wasm_name(&mut section)? != "linking" {
+            continue;
+        }
+        if found_linking || read_wasm_u32(&mut section)? != 2 {
+            return None;
+        }
+        found_linking = true;
+        while let Some((&id, rest)) = section.split_first() {
+            section = rest;
+            let subsection = read_wasm_payload(&mut section)?;
+            if id == 8 {
+                // WASM_SYMBOL_TABLE
+                if symbols.is_some() {
+                    return None;
+                }
+                symbols = Some(read_wasm_symbol_table(subsection)?);
             }
         }
     }
+    // Empty translation units can have a linking section with no symbol table.
+    found_linking.then(|| symbols.unwrap_or_default())
+}
 
-    fn read_str<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a str> {
-        let len = read_u32_leb(data, pos)? as usize;
-        let end = pos.checked_add(len)?;
-        let s = std::str::from_utf8(data.get(*pos..end)?).ok()?;
-        *pos = end;
-        Some(s)
-    }
+fn read_wasm_symbol_table(mut data: &[u8]) -> Option<Vec<String>> {
+    const WASM_SYM_BINDING_LOCAL: u32 = 0x02;
+    const WASM_SYM_UNDEFINED: u32 = 0x10;
+    const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
 
-    let mut out = Vec::new();
-    if wasm.len() < 8 || &wasm[0..4] != b"\0asm" {
-        return out;
-    }
-    let mut pos = 8;
-    while pos < wasm.len() {
-        let sec_id = wasm[pos];
-        pos += 1;
-        let Some(sec_size) = read_u32_leb(wasm, &mut pos) else {
-            break;
-        };
-        let Some(sec_end) = pos.checked_add(sec_size as usize) else {
-            break;
-        };
-        if sec_end > wasm.len() {
-            break;
-        }
-        if sec_id == 0 {
-            let mut cur = pos;
-            if read_str(wasm, &mut cur) == Some("linking")
-                && read_u32_leb(wasm, &mut cur) == Some(2)
-            {
-                while cur < sec_end {
-                    let sub_id = wasm[cur];
-                    cur += 1;
-                    let Some(sub_size) = read_u32_leb(wasm, &mut cur) else {
-                        break;
-                    };
-                    let Some(sub_end) = cur.checked_add(sub_size as usize) else {
-                        break;
-                    };
-                    if sub_end > sec_end {
-                        break;
-                    }
-                    // WASM_SYMBOL_TABLE = 8
-                    if sub_id == 8 {
-                        let mut sc = cur;
-                        let Some(count) = read_u32_leb(wasm, &mut sc) else {
-                            break;
-                        };
-                        const WASM_SYM_BINDING_LOCAL: u32 = 0x02;
-                        const WASM_SYM_UNDEFINED: u32 = 0x10;
-                        const WASM_SYM_EXPLICIT_NAME: u32 = 0x40;
-                        for _ in 0..count {
-                            if sc >= sub_end {
-                                break;
-                            }
-                            let kind = wasm[sc];
-                            sc += 1;
-                            let Some(flags) = read_u32_leb(wasm, &mut sc) else {
-                                break;
-                            };
-                            let undefined = (flags & WASM_SYM_UNDEFINED) != 0;
-                            let local = (flags & WASM_SYM_BINDING_LOCAL) != 0;
-                            let explicit_name = (flags & WASM_SYM_EXPLICIT_NAME) != 0;
-                            let name = match kind {
-                                // FUNCTION(0), GLOBAL(2), EVENT(4), TABLE(5)
-                                0 | 2 | 4 | 5 => {
-                                    if read_u32_leb(wasm, &mut sc).is_none() {
-                                        break;
-                                    }
-                                    if !undefined || explicit_name {
-                                        read_str(wasm, &mut sc)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                // DATA(1)
-                                1 => {
-                                    let n = read_str(wasm, &mut sc);
-                                    if !undefined
-                                        && (read_u32_leb(wasm, &mut sc).is_none()
-                                            || read_u32_leb(wasm, &mut sc).is_none()
-                                            || read_u32_leb(wasm, &mut sc).is_none())
-                                    {
-                                        break;
-                                    }
-                                    n
-                                }
-                                // SECTION(3)
-                                3 => {
-                                    if read_u32_leb(wasm, &mut sc).is_none() {
-                                        break;
-                                    }
-                                    None
-                                }
-                                _ => break,
-                            };
-                            if !undefined
-                                && !local
-                                && let Some(sym) = name
-                            {
-                                out.push(sym.to_owned());
-                            }
-                        }
-                    }
-                    cur = sub_end;
+    let count = read_wasm_u32(&mut data)?;
+    let mut symbols = Vec::new();
+    for _ in 0..count {
+        let (&kind, rest) = data.split_first()?;
+        data = rest;
+        let flags = read_wasm_u32(&mut data)?;
+        let undefined = flags & WASM_SYM_UNDEFINED != 0;
+        let local = flags & WASM_SYM_BINDING_LOCAL != 0;
+        let name = match kind {
+            // FUNCTION(0), GLOBAL(2), TAG(4), TABLE(5)
+            0 | 2 | 4 | 5 => {
+                read_wasm_u32(&mut data)?;
+                if !undefined || flags & WASM_SYM_EXPLICIT_NAME != 0 {
+                    Some(read_wasm_name(&mut data)?)
+                } else {
+                    None
                 }
             }
+            // DATA(1)
+            1 => {
+                let name = read_wasm_name(&mut data)?;
+                if !undefined {
+                    for _ in 0..3 {
+                        read_wasm_u32(&mut data)?;
+                    }
+                }
+                Some(name)
+            }
+            // SECTION(3)
+            3 => {
+                read_wasm_u32(&mut data)?;
+                None
+            }
+            _ => return None,
+        };
+        if !undefined
+            && !local
+            && let Some(name) = name
+        {
+            if name.is_empty() || name.contains('\0') {
+                return None;
+            }
+            symbols.push(name.to_owned());
         }
-        pos = sec_end;
     }
-    out
+    data.is_empty().then_some(symbols)
+}
+
+fn read_wasm_u32(data: &mut &[u8]) -> Option<u32> {
+    let mut value = 0;
+    for shift in (0..32).step_by(7) {
+        let (&byte, rest) = data.split_first()?;
+        *data = rest;
+        if shift == 28 && byte >= 0x10 {
+            return None;
+        }
+        value |= u32::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn read_wasm_payload<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = read_wasm_u32(data)? as usize;
+    let (payload, rest) = data.split_at_checked(len)?;
+    *data = rest;
+    Some(payload)
+}
+
+fn read_wasm_name<'a>(data: &mut &'a [u8]) -> Option<&'a str> {
+    std::str::from_utf8(read_wasm_payload(data)?).ok()
 }

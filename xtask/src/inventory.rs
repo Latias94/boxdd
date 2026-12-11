@@ -48,6 +48,21 @@ pub fn run(root: &Path, check: bool) -> Result {
                 "{INVENTORY} must match Box2D {revision}\nunclassified: {missing:?}\nremoved: {removed:?}\nrun `cargo run -p xtask -- api-inventory` and review new entries"
             ).into());
         }
+        for (path, double_precision) in [
+            ("boxdd-sys/src/bindings_single.rs", false),
+            ("boxdd-sys/src/bindings_double.rs", true),
+        ] {
+            let bindings =
+                fs::read_to_string(root.join(path)).map_err(|error| format!("{path}: {error}"))?;
+            let missing = missing_binding_functions(&classified, &bindings, double_precision);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "{path} is missing public functions from {INVENTORY}: {}\nrun `cargo run -p xtask -- bindgen-sync`",
+                    missing.join(", ")
+                )
+                .into());
+            }
+        }
         let count = |status| statuses.values().filter(|value| **value == status).count();
         println!(
             "Box2D {revision}: {} public functions ({} safe, {} sys-only, {} planned)",
@@ -71,6 +86,29 @@ pub fn run(root: &Path, check: bool) -> Result {
         );
     }
     Ok(())
+}
+
+fn missing_binding_functions<'a>(
+    classified: &'a BTreeSet<String>,
+    bindings: &str,
+    double_precision: bool,
+) -> Vec<&'a str> {
+    let declared: BTreeSet<_> = bindings
+        .lines()
+        .filter_map(|line| {
+            let declaration = line.trim_start().strip_prefix("pub fn ")?;
+            let (name, _) = declaration.split_once('(')?;
+            Some(match (double_precision, name.trim_end()) {
+                (true, "b2CreateWorldDoublePrecision") => "b2CreateWorld",
+                (_, name) => name,
+            })
+        })
+        .collect();
+    classified
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !declared.contains(name))
+        .collect()
 }
 
 fn read_statuses(inventory: &toml::Table) -> Result<BTreeMap<&str, &str>> {
@@ -233,5 +271,30 @@ B2_API int b2Second(
     #[test]
     fn rejects_an_unrecognized_export() {
         assert!(header_functions("B2_API extern int b2Global;").is_err());
+    }
+
+    #[test]
+    fn checks_function_declarations_in_each_precision() {
+        let classified = BTreeSet::from(["b2CreateWorld".into(), "b2DestroyWorld".into()]);
+        let single = "\
+unsafe extern \"C\" {
+    pub fn b2CreateWorld(def: *const b2WorldDef) -> b2WorldId;
+    pub fn b2DestroyWorld(
+        id: b2WorldId,
+    );
+}
+";
+        let double = single.replace("b2CreateWorld", "b2CreateWorldDoublePrecision");
+        assert!(missing_binding_functions(&classified, single, false).is_empty());
+        assert!(missing_binding_functions(&classified, &double, true).is_empty());
+        assert_eq!(
+            missing_binding_functions(&classified, &double, false),
+            ["b2CreateWorld"]
+        );
+        let incomplete = double.replace("pub fn b2DestroyWorld", "// pub fn b2DestroyWorld");
+        assert_eq!(
+            missing_binding_functions(&classified, &incomplete, true),
+            ["b2DestroyWorld"]
+        );
     }
 }
