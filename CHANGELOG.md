@@ -9,6 +9,15 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+### 0.7 Breaking Changes
+
+- Build pinned Box2D 3.3-dev (`1b7aa84`) from unmodified upstream sources and refreshed single- and double-precision bindings.
+- Create worlds directly through `World::new` or `World::default`. `Foundation` is removed. Worlds are `Send` and `!Sync`, with `&World` reads and `&mut World` mutations.
+- Support all ten joint types. Add pull-model task batches with `World::step_with`, chain building, buoyancy, and `World::state_hash`.
+- Keep snapshot, recording, and replay in the raw FFI layer. Safe Rust users must replace the 0.6 persistence and replay APIs before upgrading.
+- Build WebAssembly for `wasm32-unknown-unknown` as a single module with live Rust callbacks. Node smoke tests verify zero imports and callback execution in both precisions.
+- Remove Emscripten and signed prebuilt provider workflows. Replace them with vendored builds, the four-command `xtask`, and a static documentation page.
+
 ## [0.6.0] - 2026-08-09
 
 This coordinated `boxdd`, `boxdd-sys`, and `bevy_boxdd` release targets the pinned Box2D 3.2.0
