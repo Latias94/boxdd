@@ -27,8 +27,8 @@ fn main() -> boxdd::Result<()> {
 }
 ```
 
-See the [example catalog](examples/README.md) for runnable simulations, queries,
-collision helpers, and the Box2D pull-model task API.
+See the [example catalog](https://github.com/Latias94/boxdd/tree/main/boxdd/examples)
+for runnable simulations, queries, collision helpers, and the Box2D pull-model task API.
 
 ## Optional features
 

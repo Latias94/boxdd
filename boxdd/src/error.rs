@@ -1,7 +1,6 @@
 //! Error types for safe `boxdd` operations.
 
 use crate::joints::JointType;
-use crate::shapes::ShapeType;
 
 /// Result alias for fallible `boxdd` operations.
 pub type Result<T> = core::result::Result<T, Error>;
@@ -29,12 +28,9 @@ pub enum Error {
         actual: JointType,
     },
 
-    /// A shape handle did not have the requested concrete shape type.
-    #[error("wrong shape type: expected {expected:?}, got {actual:?}")]
-    WrongShapeType {
-        expected: ShapeType,
-        actual: ShapeType,
-    },
+    /// All native Box2D world slots are in use.
+    #[error("Box2D world slot limit reached")]
+    WorldLimitReached,
 
     /// Attempted to mutate or destroy a shape owned by a chain independently.
     #[error("shape is owned by a chain and cannot be modified or destroyed independently")]

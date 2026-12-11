@@ -2,43 +2,75 @@
 
 use core::ffi::{CStr, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, Once, RwLock};
 
 use boxdd_sys::ffi;
 
+use crate::core::callback_guard::CallbackGuard;
 use crate::error::{Error, Result};
 
 /// Serializes `b2CreateWorld` and `b2DestroyWorld` because upstream Box2D stores worlds in an
 /// unlocked process-global `b2_worlds[]` array.
 pub(crate) static WORLD_SLOTS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Set to `true` as soon as the first [`crate::World`] is created so length-scale mutation is
-/// rejected after worlds exist.
-static ANY_WORLD_CREATED: AtomicBool = AtomicBool::new(false);
+static RUNTIME_INIT: Once = Once::new();
+static LENGTH_UNITS_FROZEN: Mutex<bool> = Mutex::new(false);
 
-pub(crate) fn mark_world_created() {
-    ANY_WORLD_CREATED.store(true, Ordering::Release);
+// Box2D defines B2_HUGE in constants.h as a precision-dependent length in world units.
+const HUGE_METERS: f32 = if boxdd_sys::IS_DOUBLE_PRECISION {
+    100_000_000.0
+} else {
+    100_000.0
+};
+
+#[inline]
+pub(crate) fn ensure_runtime_initialized() {
+    RUNTIME_INIT.call_once(|| {
+        assert_eq!(
+            unsafe { ffi::b2IsDoublePrecision() },
+            boxdd_sys::IS_DOUBLE_PRECISION,
+            "linked Box2D library precision disagrees with boxdd-sys feature"
+        );
+        // The macOS and Windows timers lazily write their conversion factor on first use.
+        unsafe {
+            let _ = ffi::b2GetMilliseconds(0);
+        }
+        ensure_native_hooks_initialized();
+        *LENGTH_UNITS_FROZEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    });
 }
 
 /// Set the process-global length units per meter used to scale Box2D tuning thresholds.
 ///
-/// Must be called **before** creating any [`crate::World`]. Calling this with a non-positive or
-/// non-finite value, or after a world has been created, returns [`Error::InvalidArgument`].
+/// Set this before using Box2D defaults, geometry, worlds, or timers that initialize the runtime.
+/// Returns [`Error::InvalidArgument`] after initialization or if derived thresholds would be
+/// zero or non-finite.
 pub fn set_length_units_per_meter(units: f32) -> Result<()> {
-    if !units.is_finite() || units <= 0.0 {
+    let slop = 0.005 * units;
+    // Hull welding uses squared slop. Wind drag converts air density from cubic metres.
+    let volume_units = units * units * units;
+    if !units.is_finite()
+        || units <= 0.0
+        || 0.25 * slop * slop <= 0.0
+        || !(slop * slop).is_finite()
+        || !(HUGE_METERS * units).is_finite()
+        || !volume_units.is_finite()
+        || !(1.225 / volume_units).is_finite()
+    {
         return Err(Error::invalid_argument(
             "set_length_units_per_meter",
-            "expected a finite positive f32",
+            "expected finite positive units and derived thresholds",
         ));
     }
-    let _guard = WORLD_SLOTS_LOCK
+    let frozen = LENGTH_UNITS_FROZEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if ANY_WORLD_CREATED.load(Ordering::Acquire) {
+    if *frozen {
         return Err(Error::invalid_argument(
             "set_length_units_per_meter",
-            "must be configured before creating the first World",
+            "must be configured before initializing Box2D",
         ));
     }
     unsafe { ffi::b2SetLengthUnitsPerMeter(units) };
@@ -49,77 +81,162 @@ pub fn set_length_units_per_meter(units: f32) -> Result<()> {
 #[inline]
 #[must_use]
 pub fn length_units_per_meter() -> f32 {
+    ensure_runtime_initialized();
     unsafe { ffi::b2GetLengthUnitsPerMeter() }
+}
+
+pub(crate) fn linear_slop() -> f32 {
+    0.005 * length_units_per_meter()
+}
+
+pub(crate) fn huge_length() -> f32 {
+    HUGE_METERS * length_units_per_meter()
 }
 
 type AssertHook = dyn Fn(&str, &str, i32) -> bool + Send + Sync + 'static;
 type LogHook = dyn Fn(&str) + Send + Sync + 'static;
 
+static NATIVE_HOOKS_INIT: Once = Once::new();
 static ASSERT_HOOK: RwLock<Option<Arc<AssertHook>>> = RwLock::new(None);
 static LOG_HOOK: RwLock<Option<Arc<LogHook>>> = RwLock::new(None);
+
+/// Install the fixed native callbacks before entering APIs that may assert or log.
+pub(crate) fn ensure_native_hooks_initialized() {
+    NATIVE_HOOKS_INIT.call_once(|| unsafe {
+        ffi::b2SetAssertCallback(Some(assert_trampoline));
+        ffi::b2SetLogCallback(Some(log_trampoline));
+    });
+}
+
+fn catch_hook<R: Copy>(fallback: R, call: impl FnOnce() -> R) -> R {
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(value) => value,
+        Err(payload) => {
+            // A user-defined panic payload can panic in Drop.
+            std::mem::forget(payload);
+            fallback
+        }
+    }
+}
 
 unsafe extern "C" fn assert_trampoline(
     condition: *const c_char,
     file_name: *const c_char,
     line_number: c_int,
 ) -> c_int {
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    catch_hook(1, || {
+        let _guard = CallbackGuard::enter();
         let hook = ASSERT_HOOK
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(hook) = hook {
-            let cond = if condition.is_null() {
-                std::borrow::Cow::Borrowed("")
-            } else {
-                unsafe { CStr::from_ptr(condition) }.to_string_lossy()
-            };
-            let file = if file_name.is_null() {
-                std::borrow::Cow::Borrowed("")
-            } else {
-                unsafe { CStr::from_ptr(file_name) }.to_string_lossy()
-            };
-            c_int::from(hook(&cond, &file, line_number))
+        let cond = if condition.is_null() {
+            std::borrow::Cow::Borrowed("")
         } else {
+            unsafe { CStr::from_ptr(condition) }.to_string_lossy()
+        };
+        let file = if file_name.is_null() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            unsafe { CStr::from_ptr(file_name) }.to_string_lossy()
+        };
+        if let Some(hook) = hook {
+            // Finish catching the invocation before releasing the hook and its captures.
+            catch_hook(1, || c_int::from(hook(&cond, &file, line_number)))
+        } else {
+            eprintln!("BOX2D ASSERTION: {cond}, {file}, line {line_number}");
             1
         }
-    }));
-    res.unwrap_or(1)
+    })
 }
 
 unsafe extern "C" fn log_trampoline(message: *const c_char) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_hook((), || {
+        let _guard = CallbackGuard::enter();
         let hook = LOG_HOOK
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let msg = if message.is_null() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            unsafe { CStr::from_ptr(message) }.to_string_lossy()
+        };
         if let Some(hook) = hook {
-            let msg = if message.is_null() {
-                std::borrow::Cow::Borrowed("")
-            } else {
-                unsafe { CStr::from_ptr(message) }.to_string_lossy()
-            };
-            hook(&msg);
+            catch_hook((), || hook(&msg));
+        } else {
+            println!("Box2D: {msg}");
         }
-    }));
+    });
 }
 
 /// Install a panic-contained process-global Box2D assertion callback.
 ///
 /// Returning `true` requests a debugger breakpoint; returning `false` continues execution.
 pub fn set_assert_callback(cb: impl Fn(&str, &str, i32) -> bool + Send + Sync + 'static) {
-    let mut slot = ASSERT_HOOK
+    let cb: Arc<AssertHook> = Arc::new(cb);
+    let old = ASSERT_HOOK
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(Arc::new(cb));
-    unsafe { ffi::b2SetAssertCallback(Some(assert_trampoline)) };
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(cb);
+    drop(old);
 }
 
 /// Install a panic-contained process-global Box2D log callback.
 pub fn set_log_callback(cb: impl Fn(&str) + Send + Sync + 'static) {
-    let mut slot = LOG_HOOK
+    let cb: Arc<LogHook> = Arc::new(cb);
+    let old = LOG_HOOK
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = Some(Arc::new(cb));
-    unsafe { ffi::b2SetLogCallback(Some(log_trampoline)) };
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(cb);
+    drop(old);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BodyDef;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn body_defaults_freeze_length_units() {
+        let body = BodyDef::default();
+        assert!(body.sleep_threshold > 0.0);
+        assert!(matches!(
+            set_length_units_per_meter(2.0),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn replacing_a_log_hook_allows_its_captures_to_reenter() {
+        struct ReplaceOnDrop(Arc<AtomicBool>);
+
+        impl Drop for ReplaceOnDrop {
+            fn drop(&mut self) {
+                let invoked = Arc::clone(&self.0);
+                set_log_callback(move |_| {
+                    let _ = BodyDef::default();
+                    invoked.store(true, Ordering::Relaxed);
+                });
+            }
+        }
+
+        let invoked = Arc::new(AtomicBool::new(false));
+        let capture = ReplaceOnDrop(Arc::clone(&invoked));
+        set_log_callback(move |_| {
+            let _ = &capture;
+        });
+        set_log_callback(|_| {});
+        ensure_runtime_initialized();
+        {
+            // Match log dispatch from inside b2CreateWorld while the slot lock is held.
+            let _slots = WORLD_SLOTS_LOCK.lock().unwrap();
+            unsafe { log_trampoline(c"test log".as_ptr()) };
+        }
+        assert!(invoked.load(Ordering::Relaxed));
+
+        let old = LOG_HOOK.write().unwrap().take();
+        drop(old);
+    }
 }

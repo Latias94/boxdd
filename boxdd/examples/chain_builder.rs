@@ -19,7 +19,7 @@ fn main() -> boxdd::Result<()> {
     // the two inner edges coincide so the builder can cancel them.
     let tile = Polygon::box_(1.0, 0.5);
     let neighbor = Polygon::offset_box(1.0, 0.5, [1.998, 0.0], Rot::IDENTITY);
-    let result = compute_chains(&[tile, neighbor], 0.01);
+    let result = compute_chains(&[tile, neighbor], 0.01)?;
     assert_eq!(result.status, ChainStatus::Success);
     assert_eq!(result.chains.len(), 1);
     let contour = result
@@ -42,7 +42,7 @@ fn main() -> boxdd::Result<()> {
     );
 
     // Same-direction duplicate edges report Overlap instead of canceling.
-    let duplicate_status = compute_chains(&[tile, tile], 0.01).status;
+    let duplicate_status = compute_chains(&[tile, tile], 0.01)?.status;
     assert_eq!(duplicate_status, ChainStatus::Overlap);
     println!(
         "Terrain has {} segments. Welded loop has {} segments. Duplicate tiles report {duplicate_status:?}.",

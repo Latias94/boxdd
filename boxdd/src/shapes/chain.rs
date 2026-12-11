@@ -4,20 +4,22 @@ use std::slice;
 use boxdd_sys::ffi;
 
 use super::Polygon;
-use super::runtime::{points_separated, valid_material, valid_polygon};
+use super::runtime::{points_separated, valid_material};
 use crate::body::BodyMut;
-use crate::core::callback_guard::assert_not_in_callback;
+use crate::core::callback_guard::check_not_in_callback;
 use crate::core::ffi_vec::collect_ffi_vec;
+use crate::core::global::{ensure_runtime_initialized, linear_slop};
 use crate::core::user_data::UserDataKind;
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::id::{BodyId, ChainId, ShapeId};
-use crate::math::Vec2;
+use crate::math::{Vec2, is_non_negative};
 use crate::tuning::SurfaceMaterial;
 use crate::world::World;
 
-/// Definition of a one-sided chain with at least four body-local points.
-/// Closed chains run counterclockwise. Open chains use one ghost point at each end.
+/// Definition of a one-sided chain in body-local coordinates.
+/// Closed chains need at least three counterclockwise points. Open chains need at least two
+/// points and use one ghost point at each end.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChainDef {
@@ -35,6 +37,7 @@ pub struct ChainDef {
 
 impl Default for ChainDef {
     fn default() -> Self {
+        ensure_runtime_initialized();
         let raw = unsafe { ffi::b2DefaultChainDef() };
         Self {
             points: Vec::new(),
@@ -160,10 +163,12 @@ impl BodyMut<'_> {
         let def = def.borrow();
         let points = &def.points;
         let count = points.len();
-        if !(4..=i32::MAX as usize).contains(&count) {
+        let min_points = if def.is_loop { 3 } else { 2 };
+        // The native loop indexes the second following vertex with `i + 2`.
+        if !(min_points..i32::MAX as usize).contains(&count) {
             return Err(Error::invalid_argument(
                 OPERATION,
-                "expected at least four chain points",
+                "expected at least two points for an open chain or three for a closed loop",
             ));
         }
         let segment_count = if def.is_loop { count } else { count - 1 };
@@ -209,7 +214,7 @@ impl BodyMut<'_> {
             raw.ghost2 = ghost2.into();
         }
 
-        let points: Vec<_> = points.iter().copied().map(ffi::b2Vec2::from).collect();
+        let points = Vec2::as_ffi_slice(points);
         let materials: Vec<_> = def
             .materials
             .iter()
@@ -224,6 +229,12 @@ impl BodyMut<'_> {
         raw.isLoop = def.is_loop;
         raw.enableSensorEvents = def.enable_sensor_events;
         let chain = unsafe { ffi::b2CreateChain(self.id().into_raw(), &raw) };
+        if chain.index1 == 0 {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "chain definition rejected",
+            ));
+        }
         Ok(self.world().wrap_chain(chain))
     }
 }
@@ -247,9 +258,12 @@ impl<'w> ChainRef<'w> {
     /// Segment shape IDs in the same order as the chain's edges.
     #[must_use]
     pub fn segments(&self) -> Vec<ShapeId> {
-        collect_ffi_vec(self.segment_count() as i32, |out, capacity| unsafe {
-            ffi::b2Chain_GetSegments(self.id.into_raw(), out, capacity)
-        })
+        // SAFETY: Box2D fills the prefix it reports, up to `capacity` segment IDs.
+        unsafe {
+            collect_ffi_vec(self.segment_count() as i32, |out, capacity| {
+                ffi::b2Chain_GetSegments(self.id.into_raw(), out, capacity)
+            })
+        }
         .into_iter()
         .map(|raw| self.world.wrap_shape(raw))
         .collect()
@@ -299,6 +313,8 @@ impl ChainMut<'_> {
         self.as_ref().surface_material(segment_index)
     }
 
+    /// Replace one segment's material. Existing recycled contacts keep their previous mixed
+    /// coefficients until Box2D recomputes the contact manifold.
     pub fn set_surface_material(
         &mut self,
         segment_index: usize,
@@ -327,6 +343,8 @@ impl ChainMut<'_> {
         Ok(())
     }
 
+    /// Replace the material of every segment. Existing recycled contacts keep their previous
+    /// mixed coefficients until Box2D recomputes the contact manifold.
     pub fn set_all_surface_materials(&mut self, material: SurfaceMaterial) {
         if valid_material(material) {
             unsafe { ffi::b2Chain_SetAllSurfaceMaterials(self.id.into_raw(), &material.into()) };
@@ -371,44 +389,51 @@ pub struct ChainBuildResult {
 
 /// Merge polygons in a common local coordinate frame into closed contours.
 ///
-/// # Panics
-/// Panics if the tolerance is non-finite or the polygons cannot be represented by Box2D's grid.
-#[must_use]
-pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> ChainBuildResult {
-    assert_not_in_callback("compute_chains");
-    let tolerance = weld_tolerance.max(0.005 * crate::length_units_per_meter());
+/// The effective tolerance is at least Box2D's linear slop. Returns [`Error::InvalidArgument`]
+/// for invalid tolerances, polygons, or vertices outside the builder's grid.
+pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> Result<ChainBuildResult> {
+    const OPERATION: &str = "compute_chains";
+    check_not_in_callback()?;
+    let tolerance = weld_tolerance.max(linear_slop());
     let cell_size = 2.0 * tolerance;
-    assert!(
-        weld_tolerance.is_finite() && cell_size > 0.0 && (tolerance * tolerance).is_finite(),
-        "invalid weld tolerance"
-    );
+    if !is_non_negative(weld_tolerance) || !(tolerance * tolerance).is_finite() {
+        return Err(Error::invalid_argument(OPERATION, "invalid weld tolerance"));
+    }
 
-    let mut vertex_count = 0usize;
-    let polygons: Vec<_> = polygons
-        .iter()
-        .map(|&polygon| {
-            assert!(
-                polygon.vertex_count() >= 3 && valid_polygon(polygon),
-                "invalid chain builder polygon"
-            );
-            let raw = *polygon.as_raw();
-            vertex_count += raw.count as usize;
-            assert!(
-                vertex_count <= i32::MAX as usize,
-                "too many chain builder vertices"
-            );
-            // Keep cell indices strictly inside +/-2^30 so `floorf(x / cellSize) +/- 1` in Box2D's
-            // 3x3 spatial-hash lookup can never overflow signed 32-bit `int`.
-            const MAX_GRID_COORD: f32 = 1_073_741_824.0;
-            assert!(
-                raw.vertices[..raw.count as usize].iter().all(|point| {
-                    (point.x / cell_size).abs().max((point.y / cell_size).abs()) < MAX_GRID_COORD
-                }),
-                "polygon vertex outside the chain builder grid"
-            );
-            raw
-        })
-        .collect();
+    // Box2D sums all vertices and allocates growing arrays of points and edge pairs.
+    const MAX_VERTICES: i32 = i32::MAX / (2 * size_of::<Vec2>() as i32);
+    let too_many_vertices =
+        || Error::invalid_argument(OPERATION, "too many chain builder vertices");
+    if polygons.len() > (MAX_VERTICES / 3) as usize {
+        return Err(too_many_vertices());
+    }
+    let mut vertex_count = 0i32;
+    let mut raw_polygons = Vec::with_capacity(polygons.len());
+    for polygon in polygons {
+        if !polygon.is_valid() {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid chain builder polygon",
+            ));
+        }
+        let raw = polygon.as_raw();
+        vertex_count = vertex_count
+            .checked_add(raw.count)
+            .filter(|&count| count <= MAX_VERTICES)
+            .ok_or_else(too_many_vertices)?;
+        // The next smaller f32 leaves room for adjacent cells. The splitting pass uses
+        // cells at least twice as large as the welding pass.
+        const MAX_GRID_COORD: f32 = i32::MAX as f32;
+        if polygon.vertices().iter().any(|point| {
+            (point.x / cell_size).abs().max((point.y / cell_size).abs()) >= MAX_GRID_COORD
+        }) {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "polygon vertex outside the chain builder grid",
+            ));
+        }
+        raw_polygons.push(*raw);
+    }
 
     struct NativeChains(ffi::b2ChainResult);
 
@@ -419,7 +444,7 @@ pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> ChainBuildRe
     }
 
     let raw = NativeChains(unsafe {
-        ffi::b2ComputeChains(polygons.as_ptr(), polygons.len() as i32, weld_tolerance)
+        ffi::b2ComputeChains(raw_polygons.as_ptr(), raw_polygons.len() as i32, tolerance)
     });
     let status = match raw.0.status {
         ffi::b2ChainStatus_b2_chainStatusSuccess => ChainStatus::Success,
@@ -446,5 +471,47 @@ pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> ChainBuildRe
             })
             .collect()
     };
-    ChainBuildResult { status, chains }
+    Ok(ChainBuildResult { status, chains })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BodyDef, Rot};
+
+    #[test]
+    fn two_point_open_chain_and_welded_triangle_create_native_segments() {
+        let mut world = World::default();
+        let ground = world.create_body(BodyDef::static_body());
+        let open = world
+            .create_chain(ground, ChainDef::new([[2.0, 0.0], [1.0, 0.0]]))
+            .unwrap();
+        assert_eq!(world.chain(open).unwrap().segment_count(), 1);
+
+        let triangle = Polygon::from_points(&[Vec2::ZERO, Vec2::X, Vec2::Y], 0.0).unwrap();
+        let result = compute_chains(&[triangle], 0.0).unwrap();
+        assert_eq!(result.status, ChainStatus::Success);
+        let [contour]: [ChainLoop; 1] = result.chains.try_into().unwrap();
+        assert_eq!(contour.points.len(), 3);
+        let closed = world
+            .create_chain(ground, ChainDef::new(contour.points).is_loop(true))
+            .unwrap();
+        assert_eq!(world.chain(closed).unwrap().segment_count(), 3);
+    }
+
+    #[test]
+    fn chain_builder_reports_invalid_tolerance_and_grid_coordinates() {
+        let tile = Polygon::square(1.0);
+        for tolerance in [-1.0, f32::NAN, f32::MAX] {
+            assert!(matches!(
+                compute_chains(&[tile], tolerance),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+        let distant = Polygon::offset_box(512.0, 1.0, [1.0e9, 0.0], Rot::IDENTITY);
+        assert!(matches!(
+            compute_chains(&[distant], 0.01),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
 }

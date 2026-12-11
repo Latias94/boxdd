@@ -1,13 +1,14 @@
-use crate::{BodyId, Position, Result, Vec2, World};
+use crate::{BodyId, Error, Position, Result, Vec2, World};
 
 use super::JointBase;
 
 joint_definition! {
-    /// Model the ground spring of a dynamic character mover along frame B's y axis.
+    /// Model a ground spring for a dynamic character mover. Box2D measures extension along
+    /// frame B's y axis and applies the spring impulse along the world-space contact normal.
     PogoJointDef(b2PogoJointDef, b2DefaultPogoJointDef);
     create_pogo_joint => b2CreatePogoJoint;
     {
-        /// World-space normal at the ground contact.
+        /// World-space normal at the ground contact. Creation normalizes a nonzero normal.
         normal: Vec2 => normal,
         spring_hertz: f32 => hertz,
         spring_damping_ratio: f32 => dampingRatio,
@@ -24,10 +25,20 @@ joint_definition! {
          def.max_tension_force, def.max_compression_force].into_iter().all(|value| value >= 0.0)
             => "pogo rest length, spring tuning, and force magnitudes must be nonnegative"
     }
+    prepare(def, operation) {
+        def.normal = def.normal.normalize_or_zero();
+        if def.normal == Vec2::ZERO {
+            if def.spring_hertz > 0.0 {
+                return Err(Error::invalid_argument(operation, "an active pogo spring needs a nonzero normal"));
+            }
+            def.normal = Vec2::Y;
+        }
+    }
 }
 
 impl PogoJointDef {
-    /// Place the ground and mover anchors at separate world points with a world-up spring axis.
+    /// Place the ground and mover anchors at separate world points. The default ground normal
+    /// is world up ([`Vec2::Y`]). Use [`Self::normal`] to set it for a sloped surface.
     pub fn from_world_anchors(
         world: &World,
         body_a: BodyId,
@@ -35,7 +46,8 @@ impl PogoJointDef {
         anchor_a: impl Into<Position>,
         anchor_b: impl Into<Position>,
     ) -> Result<Self> {
-        JointBase::from_world_anchors(world, body_a, body_b, anchor_a, anchor_b).map(Self::new)
+        JointBase::from_world_anchors(world, body_a, body_b, anchor_a, anchor_b)
+            .map(|base| Self::new(base).normal(Vec2::Y))
     }
 }
 

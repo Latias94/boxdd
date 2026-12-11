@@ -2,7 +2,7 @@ use std::ffi::CString;
 
 use boxdd_sys::ffi;
 
-use crate::core::global::WORLD_SLOTS_LOCK;
+use crate::core::global::ensure_runtime_initialized;
 use crate::error::{Error, Result};
 use crate::math::{Position, Rot, Vec2};
 
@@ -63,12 +63,8 @@ pub struct BodyDef {
 
 impl Default for BodyDef {
     fn default() -> Self {
-        let raw = {
-            let _guard = WORLD_SLOTS_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            unsafe { ffi::b2DefaultBodyDef() }
-        };
+        ensure_runtime_initialized();
+        let raw = unsafe { ffi::b2DefaultBodyDef() };
         Self {
             body_type: raw.type_.into(),
             position: raw.position.into(),

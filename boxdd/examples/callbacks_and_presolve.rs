@@ -58,18 +58,16 @@ fn main() -> boxdd::Result<()> {
     world.set_custom_filter_callback(move |shape_a, shape_b| {
         ![shape_a, shape_b].contains(&filtered)
     });
-    world.set_pre_solve_and_continuous_callbacks(
-        Some(move |shape_a, shape_b, manifold: &mut Manifold| {
-            if [shape_a, shape_b].contains(&ghost) {
-                // Zero contact points disables this manifold for the current step.
-                manifold.point_count = 0;
-            }
-        }),
-        Some(move |shape_a, shape_b, _point, _normal| {
-            // Returning false from PreContinuous skips the fast ball's time-of-impact response.
-            ![shape_a, shape_b].contains(&fast_shape)
-        }),
-    );
+    world.set_pre_solve_callback(move |shape_a, shape_b, manifold: &mut Manifold| {
+        if [shape_a, shape_b].contains(&ghost) {
+            // Zero contact points disables this manifold for the current step.
+            manifold.point_count = 0;
+        }
+    });
+    world.set_pre_continuous_callback(move |shape_a, shape_b, _point, _normal| {
+        // Returning false from PreContinuous skips the fast ball's time-of-impact response.
+        ![shape_a, shape_b].contains(&fast_shape)
+    });
     world.set_friction_callback(|friction_a, id_a, friction_b, id_b| {
         if [id_a, id_b].contains(&SLICK_FLOOR) {
             0.0

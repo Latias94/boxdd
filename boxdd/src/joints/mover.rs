@@ -1,5 +1,11 @@
-use super::base::is_non_negative;
+use boxdd_sys::ffi;
+
 use crate::Vec2;
+use crate::math::is_non_negative;
+
+fn valid_force(force: Vec2) -> bool {
+    is_non_negative(force.x) && is_non_negative(force.y)
+}
 
 joint_definition! {
     /// Drive a dynamic character mover separately along the two axes.
@@ -12,7 +18,7 @@ joint_definition! {
         max_velocity_force: Vec2 => maxVelocityForce,
     }
     validate(def) {
-        is_non_negative(def.max_velocity_force.x) && is_non_negative(def.max_velocity_force.y)
+        valid_force(def.max_velocity_force)
             => "mover joint max_velocity_force components must be non-negative"
     }
 }
@@ -26,6 +32,15 @@ typed_joint! {
     }
     set {
         set_linear_velocity(velocity: Vec2) = b2MoverJoint_SetLinearVelocity;
-        set_max_velocity_force(force: Vec2) = b2MoverJoint_SetMaxVelocityForce;
+    }
+}
+
+impl MoverJointMut<'_> {
+    /// Set finite, non-negative force limits along the two axes.
+    pub fn set_max_velocity_force(&mut self, force: impl Into<Vec2>) {
+        let force = force.into();
+        if valid_force(force) {
+            unsafe { ffi::b2MoverJoint_SetMaxVelocityForce(self.0.raw_mut(), force.into()) };
+        }
     }
 }

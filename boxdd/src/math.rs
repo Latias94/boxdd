@@ -9,6 +9,8 @@ use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAss
 
 use boxdd_sys::ffi;
 
+use crate::core::global::{ensure_native_hooks_initialized, ensure_runtime_initialized};
+
 /// Scalar type for absolute world-space coordinates (`f32` by default, `f64` with `double-precision`).
 #[cfg(not(feature = "double-precision"))]
 pub type WorldScalar = f32;
@@ -48,6 +50,15 @@ pub struct Vec2 {
     pub x: f32,
     pub y: f32,
 }
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<Vec2>() == size_of::<ffi::b2Vec2>());
+    assert!(align_of::<Vec2>() == align_of::<ffi::b2Vec2>());
+    assert!(offset_of!(Vec2, x) == offset_of!(ffi::b2Vec2, x));
+    assert!(offset_of!(Vec2, y) == offset_of!(ffi::b2Vec2, y));
+};
 
 impl Vec2 {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
@@ -98,13 +109,14 @@ impl Vec2 {
 
     #[inline]
     #[must_use]
+    /// Normalize a finite nonzero vector. Returns zero for a zero or non-finite vector.
     pub fn normalize_or_zero(self) -> Self {
-        let len = self.length();
-        if len > f32::EPSILON {
-            self / len
-        } else {
-            Self::ZERO
+        let scale = self.x.abs().max(self.y.abs());
+        if !self.is_finite() || scale == 0.0 {
+            return Self::ZERO;
         }
+        let scaled = self / scale;
+        scaled / scaled.length()
     }
 
     #[inline]
@@ -117,6 +129,18 @@ impl Vec2 {
     #[must_use]
     pub const fn to_array(self) -> [f32; 2] {
         [self.x, self.y]
+    }
+
+    #[inline]
+    pub(crate) fn as_ffi_slice(points: &[Self]) -> &[ffi::b2Vec2] {
+        // SAFETY: Both types consist of the same two f32 fields, with identical layouts.
+        unsafe { core::slice::from_raw_parts(points.as_ptr().cast(), points.len()) }
+    }
+
+    #[inline]
+    pub(crate) fn from_ffi_slice(points: &[ffi::b2Vec2]) -> &[Self] {
+        // SAFETY: Both types consist of the same two f32 fields, with identical layouts.
+        unsafe { core::slice::from_raw_parts(points.as_ptr().cast(), points.len()) }
     }
 }
 
@@ -488,15 +512,17 @@ impl Rot {
     #[inline]
     #[must_use]
     pub fn normalize(self) -> Self {
-        let mag = (self.c * self.c + self.s * self.s).sqrt();
-        if mag > f32::EPSILON {
-            Self {
-                c: self.c / mag,
-                s: self.s / mag,
-            }
-        } else {
+        let unit = Vec2::new(self.c, self.s).normalize_or_zero();
+        if unit == Vec2::ZERO {
             Self::IDENTITY
+        } else {
+            Self::from_cos_sin(unit.x, unit.y)
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_finite(self) -> bool {
+        self.c.is_finite() && self.s.is_finite()
     }
 
     #[inline]
@@ -919,6 +945,7 @@ pub fn atan2(y: f32, x: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn compute_cos_sin(radians: f32) -> CosSin {
+    ensure_native_hooks_initialized();
     CosSin::from(unsafe { ffi::b2ComputeCosSin(radians) })
 }
 
@@ -926,6 +953,7 @@ pub fn compute_cos_sin(radians: f32) -> CosSin {
 #[inline]
 #[must_use]
 pub fn rotation_between_unit_vectors(v1: impl Into<Vec2>, v2: impl Into<Vec2>) -> Rot {
+    ensure_native_hooks_initialized();
     Rot::from(unsafe {
         ffi::b2ComputeRotationBetweenUnitVectors(v1.into().into(), v2.into().into())
     })
@@ -938,10 +966,16 @@ pub fn is_valid_float(a: f32) -> bool {
     unsafe { ffi::b2IsValidFloat(a) }
 }
 
+#[inline]
+pub(crate) fn is_non_negative(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
 /// Platform-specific high-resolution tick counter.
 #[inline]
 #[must_use]
 pub fn ticks() -> u64 {
+    ensure_runtime_initialized();
     unsafe { ffi::b2GetTicks() }
 }
 
@@ -949,12 +983,14 @@ pub fn ticks() -> u64 {
 #[inline]
 #[must_use]
 pub fn milliseconds_since(initial_ticks: u64) -> f32 {
+    ensure_runtime_initialized();
     unsafe { ffi::b2GetMilliseconds(initial_ticks) }
 }
 
 /// Elapsed milliseconds since `*ticks`, updating `*ticks` to now.
 #[inline]
 pub fn milliseconds_and_reset(ticks: &mut u64) -> f32 {
+    ensure_runtime_initialized();
     unsafe { ffi::b2GetMillisecondsAndReset(ticks) }
 }
 

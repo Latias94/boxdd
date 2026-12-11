@@ -6,12 +6,20 @@ fn distance_spring_limits_and_motor() {
     let (body_a, body_b) = body_pair(&mut world);
     let def =
         DistanceJointDef::from_world_anchors(&world, body_a, body_b, Position::ZERO, (0.0f32, 2.0))
-            .unwrap();
+            .unwrap()
+            .limits(3.0, -1.0);
     let id = world.create_distance_joint(def).unwrap();
     check_frames(&world, id, def.base);
-    assert_eq!(world.distance_joint(id).unwrap().current_length(), 2.0);
+    let joint = world.distance_joint(id).unwrap();
+    assert_eq!(joint.current_length(), 2.0);
+    assert_eq!(joint.limits(), (crate::core::global::linear_slop(), 3.0));
 
     let mut joint = world.distance_joint_mut(id).unwrap();
+    joint.set_limits(-2.0, 0.0);
+    let slop = crate::core::global::linear_slop();
+    assert_eq!(joint.limits(), (slop, slop));
+    joint.set_limits(3.0, -1.0);
+    assert_eq!(joint.limits(), (slop, 3.0));
     assert_eq!(joint.rest_length(), 2.0);
     assert!(!joint.is_spring_enabled());
     joint.set_rest_length(1.0);
@@ -162,6 +170,8 @@ fn mover_joint_drives_two_linear_axes() {
     let mut joint = world.mover_joint_mut(id).unwrap();
     joint.set_linear_velocity((2.0, 0.75));
     joint.set_max_velocity_force((22.0, 33.0));
+    joint.set_max_velocity_force((-1.0, 5.0));
+    joint.set_max_velocity_force((5.0, f32::NAN));
     assert_eq!(joint.linear_velocity(), Vec2::new(2.0, 0.75));
     assert_eq!(joint.max_velocity_force(), Vec2::new(22.0, 33.0));
     drive(&mut world);
@@ -179,7 +189,6 @@ fn pogo_joint_pushes_along_the_contact_normal() {
     let def =
         PogoJointDef::from_world_anchors(&world, body_a, body_b, Position::ZERO, [0.0f32, 2.0])
             .unwrap()
-            .normal([0.0, 1.0])
             .rest_length(2.5)
             .spring_hertz(2.0)
             .spring_damping_ratio(0.5)
@@ -187,7 +196,12 @@ fn pogo_joint_pushes_along_the_contact_normal() {
             .max_compression_force(100.0)
             .impulse(0.125)
             .velocity(0.5);
-    let id = world.create_pogo_joint(def).unwrap();
+    assert_eq!(def.normal, Vec2::Y);
+    assert!(matches!(
+        world.create_pogo_joint(def.normal(Vec2::ZERO)),
+        Err(crate::Error::InvalidArgument { .. })
+    ));
+    let id = world.create_pogo_joint(def.normal([0.0, 1.0e30])).unwrap();
     check_frames(&world, id, def.base);
     let joint = world.pogo_joint(id).unwrap();
     assert_eq!(joint.current_length(), 2.0);
@@ -292,6 +306,9 @@ fn revolute_joint_rotates_with_a_spring_torque_cap() {
     joint.set_spring_hertz(2.0);
     joint.set_spring_damping_ratio(0.6);
     joint.set_max_spring_torque(1.5);
+    joint.set_target_angle(f32::MAX);
+    joint.set_target_angle(f32::NAN);
+    assert_eq!(joint.target_angle(), core::f32::consts::PI);
     joint.set_target_angle(0.5);
     joint.enable_limit(true);
     joint.set_limits(-1.0, 1.5);
@@ -413,9 +430,8 @@ fn motion_lock_can_switch_locked_axes() {
     let id = world.create_motion_lock_joint(def).unwrap();
     check_frames(&world, id, def.base);
     let joint = world.motion_lock_joint(id).unwrap();
-    assert!(joint.lock_linear_x());
-    assert!(!joint.lock_linear_y());
-    assert!(!joint.is_linear_lock_enabled(-1));
+    assert!(joint.is_linear_x_locked());
+    assert!(!joint.is_linear_y_locked());
 
     unsafe { ffi::b2Body_SetLinearVelocity(body_b.into_raw(), Vec2::new(2.0, 2.0).into()) };
     drive(&mut world);
@@ -423,12 +439,10 @@ fn motion_lock_can_switch_locked_axes() {
     assert!(position.x.abs() < 0.001 && position.y > 2.15);
 
     let mut joint = world.motion_lock_joint_mut(id).unwrap();
-    joint.enable_linear_lock(2, true);
-    assert!(!joint.is_linear_lock_enabled(2));
-    joint.enable_linear_lock(0, false);
-    joint.enable_linear_lock(1, true);
-    assert!(!joint.is_linear_lock_enabled(0));
-    assert!(joint.is_linear_lock_enabled(1));
+    joint.lock_linear_x(false);
+    joint.lock_linear_y(true);
+    assert!(!joint.is_linear_x_locked());
+    assert!(joint.is_linear_y_locked());
 
     unsafe { ffi::b2Body_SetLinearVelocity(body_b.into_raw(), Vec2::new(2.0, 2.0).into()) };
     drive(&mut world);

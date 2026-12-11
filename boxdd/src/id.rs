@@ -38,6 +38,7 @@ impl fmt::Debug for WorldToken {
 macro_rules! define_object_id {
     ($name:ident, $raw:path, $doc:expr) => {
         #[doc = $doc]
+        /// The native 16-bit generation can wrap after repeated reuse of the same slot.
         #[derive(Copy, Clone, PartialEq, Eq, Hash)]
         pub struct $name {
             index1: i32,
@@ -78,7 +79,7 @@ macro_rules! define_object_id {
                 self.index1
             }
 
-            /// Return the native slot generation counter (diagnostic helper).
+            /// Return the native 16-bit slot generation counter (diagnostic helper).
             #[inline]
             pub const fn generation(self) -> u16 {
                 self.generation
@@ -127,6 +128,7 @@ define_object_id!(
 );
 
 /// Handle identifying a live contact manifold inside a [`crate::World`].
+/// The native 32-bit generation can wrap after repeated reuse of the same slot.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct ContactId {
     index1: i32,
@@ -168,6 +170,7 @@ impl ContactId {
     }
 
     #[inline]
+    /// Return the native 32-bit slot generation counter.
     pub const fn generation(self) -> u32 {
         self.generation
     }

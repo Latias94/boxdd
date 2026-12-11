@@ -4,7 +4,7 @@ use boxdd_sys::ffi;
 
 use super::World;
 use crate::core::callback_guard::assert_not_in_callback;
-use crate::math::Position;
+use crate::math::{Position, is_non_negative};
 
 /// A radial impulse applied to dynamic shapes in a region of the world.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -67,6 +67,14 @@ impl World {
     /// Apply a radial impulse to circles, capsules, and polygons matching the mask.
     pub fn explode(&mut self, def: &ExplosionDef) {
         assert_not_in_callback("World::explode");
+        if !def.position.is_finite()
+            || !is_non_negative(def.radius)
+            || !is_non_negative(def.falloff)
+            || !(def.radius + def.falloff).is_finite()
+            || !def.impulse_per_length.is_finite()
+        {
+            return;
+        }
         let raw = ffi::b2ExplosionDef {
             maskBits: def.mask_bits,
             position: def.position.into(),

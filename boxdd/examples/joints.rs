@@ -94,7 +94,6 @@ fn main() -> boxdd::Result<()> {
     let (body, center) = payload(&mut world, 32.0)?;
     let pogo = world.create_pogo_joint(
         PogoJointDef::from_world_anchors(&world, frame, body, center - Vec2::Y, center)?
-            .normal(Vec2::Y)
             .rest_length(1.2)
             .spring_hertz(3.0)
             .spring_damping_ratio(0.6)
@@ -123,6 +122,17 @@ fn main() -> boxdd::Result<()> {
             .contact_data()
             .is_empty()
     );
+    let mut filter = world.filter_joint_mut(filter)?;
+    filter.set_collide_connected(true);
+    filter.wake_bodies();
+    world.step(1.0 / 60.0, 4);
+    let contacts = world
+        .body(filtered)
+        .expect("filtered payload")
+        .contact_data()
+        .len();
+    assert!(contacts > 0);
+    println!("Filter joint allowed {contacts} contacts after enabling collision");
     println!("Simulated {kinds:?}");
     println!(
         "Hinge {:.2} rad, slider {:.2} m, pogo spring {:.2} m",

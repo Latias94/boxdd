@@ -1,8 +1,8 @@
 //! Inspect draw callbacks and collect owned commands for a renderer.
 
 use boxdd::{
-    BodyDef, Circle, DebugDraw, DebugDrawCmd, DebugDrawOptions, DebugDrawRecorder, HexColor,
-    Polygon, Position, ShapeDef, Vec2, World, WorldTransform,
+    BodyDef, Circle, DebugDraw, DebugDrawCmd, DebugDrawOptions, HexColor, Polygon, Position,
+    ShapeDef, Vec2, World, WorldTransform,
 };
 
 #[derive(Default)]
@@ -21,16 +21,16 @@ impl DebugDraw for ShapeCounter {
     }
 }
 
-fn inspect(world: &World) {
+fn inspect(world: &mut World) {
     let options = DebugDrawOptions::default().shapes(true);
     let mut counter = ShapeCounter::default();
     world.debug_draw(&mut counter, options);
 
-    // The recorder owns its commands. It can also append into a borrowed Vec.
-    let mut recorder = DebugDrawRecorder::new();
-    world.debug_draw(&mut recorder, options);
-    let commands = world.debug_draw_collect(options);
-    assert_eq!(commands, recorder.into_commands());
+    // Keep the command vector between frames so polygon vertices can reuse their buffers.
+    let mut commands = Vec::new();
+    world.debug_draw_collect_into(options, &mut commands);
+    world.step(1.0 / 60.0, 4);
+    world.debug_draw_collect_into(options, &mut commands);
     let center = commands
         .iter()
         .find_map(|command| match command {
@@ -54,6 +54,6 @@ fn main() -> boxdd::Result<()> {
     world.create_polygon_shape(ground, ShapeDef::default(), Polygon::box_(4.0, 0.25))?;
     let ball = world.create_body(BodyDef::dynamic().position(Position::new(1.0, 2.0)));
     world.create_circle_shape(ball, ShapeDef::default(), Circle::unit(0.5))?;
-    inspect(&world);
+    inspect(&mut world);
     Ok(())
 }

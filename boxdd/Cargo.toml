@@ -18,13 +18,13 @@ include = [
     "LICENSE-MIT",
     "LICENSE-APACHE",
     "src/**",
+    "examples/**",
 ]
 
 [dependencies]
 boxdd-sys = { workspace = true }
 thiserror = { workspace = true }
 mint = { workspace = true, optional = true }
-smallvec = { workspace = true }
 serde = { workspace = true, optional = true }
 nalgebra = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
@@ -55,7 +55,6 @@ features = []
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dev-dependencies]
-serde_json = { workspace = true }
 static_assertions = { workspace = true }
 
 [[example]]

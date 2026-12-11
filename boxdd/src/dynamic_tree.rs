@@ -11,9 +11,21 @@ pub use crate::collision::RayCastInput as TreeRayCastInput;
 pub use crate::query::TreeStats;
 
 use crate::core::callback_guard::SyncPanicSlot;
+use crate::core::global::{ensure_runtime_initialized, huge_length};
 use crate::{Aabb, Vec2};
 
 static NEXT_PROXY_ID: AtomicI32 = AtomicI32::new(0);
+
+pub(crate) fn valid_tree_capacity(capacity: i32) -> bool {
+    // Box2D stores two 32-byte nodes per proxy and uses 30-bit node indices.
+    let max_capacity = (isize::MAX as usize / 64).min((1 << 29) - 1);
+    capacity as usize <= max_capacity
+}
+
+fn valid_proxy_bounds(aabb: Aabb) -> bool {
+    let span = aabb.upper - aabb.lower;
+    aabb.is_valid() && span.x.max(span.y) < huge_length()
+}
 
 /// A proxy handle valid until that proxy is destroyed. Tree rebuilds preserve handles.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -55,12 +67,12 @@ pub enum TreeCastControl {
 }
 
 impl TreeCastControl {
-    fn into_raw(self, max_fraction: f32) -> f32 {
+    fn into_raw(self) -> f32 {
         match self {
-            Self::Ignore => -1.0,
+            // Negative results keep the current maxFraction, including a zero-length cast.
+            Self::Ignore | Self::Continue => -1.0,
             Self::Terminate => 0.0,
             Self::Clip(fraction) => fraction,
-            Self::Continue => max_fraction,
         }
     }
 }
@@ -82,10 +94,9 @@ impl DynamicTree {
     /// Create an empty tree with an initial proxy capacity hint.
     #[must_use]
     pub fn new(proxy_capacity: i32) -> Self {
-        // Box2D stores two 32-byte nodes per proxy and uses 30-bit node indices.
-        let max_capacity = (isize::MAX as usize / 64).min((1 << 29) - 1);
+        ensure_runtime_initialized();
         assert!(
-            proxy_capacity as usize <= max_capacity,
+            valid_tree_capacity(proxy_capacity),
             "invalid proxy capacity"
         );
         let raw = unsafe { ffi::b2CreateDynamicTree(proxy_capacity) };
@@ -99,7 +110,7 @@ impl DynamicTree {
 
     /// Insert a proxy with the given bounds, category bits, and application data.
     pub fn create_proxy(&mut self, aabb: Aabb, category_bits: u64, user_data: u64) -> TreeProxyId {
-        assert!(aabb.is_valid(), "invalid proxy bounds");
+        assert!(valid_proxy_bounds(aabb), "invalid proxy bounds");
         let id = TreeProxyId(
             NEXT_PROXY_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -141,14 +152,14 @@ impl DynamicTree {
 
     /// Replace a proxy's bounds, reinserting the leaf in the tree.
     pub fn move_proxy(&mut self, proxy: TreeProxyId, aabb: Aabb) {
-        assert!(aabb.is_valid(), "invalid proxy bounds");
+        assert!(valid_proxy_bounds(aabb), "invalid proxy bounds");
         unsafe { ffi::b2DynamicTree_MoveProxy(self.raw.as_ptr(), self.slot(proxy), aabb.into()) };
         self.needs_rebuild = true;
     }
 
     /// Grow a proxy so its bounds include both the original bounds and `aabb`.
     pub fn enlarge_proxy(&mut self, proxy: TreeProxyId, aabb: Aabb) {
-        assert!(aabb.is_valid(), "invalid proxy bounds");
+        assert!(valid_proxy_bounds(aabb), "invalid proxy bounds");
         let old = self.bounds(proxy);
         let enlarged = old.union(aabb);
         if enlarged != old {
@@ -390,23 +401,24 @@ impl DynamicTree {
     /// Change the coordinate origin by subtracting `new_origin` from every proxy's bounds.
     pub fn shift_origin(&mut self, new_origin: impl Into<Vec2>) {
         let new_origin = new_origin.into();
-        let shifted = |aabb: Aabb| Aabb::new(aabb.lower - new_origin, aabb.upper - new_origin);
+        assert!(new_origin.is_finite(), "invalid tree origin shift");
+        let slots = self
+            .ids
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, id)| id.map(|_| slot as i32));
+        let shifted = |slot| {
+            let aabb =
+                Aabb::from(unsafe { ffi::b2DynamicTree_GetProxyBounds(self.raw.as_ptr(), slot) });
+            Aabb::new(aabb.lower - new_origin, aabb.upper - new_origin)
+        };
+        // Rounding after the shift can expand a leaf's span. Validate all leaves before moving any.
         assert!(
-            shifted(self.root_bounds()).is_valid(),
+            slots.clone().all(|slot| valid_proxy_bounds(shifted(slot))),
             "invalid tree origin shift"
         );
-        for (slot, id) in self.ids.iter().enumerate() {
-            if id.is_some() {
-                let slot = slot as i32;
-                let aabb = unsafe { ffi::b2DynamicTree_GetProxyBounds(self.raw.as_ptr(), slot) };
-                unsafe {
-                    ffi::b2DynamicTree_MoveProxy(
-                        self.raw.as_ptr(),
-                        slot,
-                        shifted(aabb.into()).into(),
-                    )
-                };
-            }
+        for slot in slots {
+            unsafe { ffi::b2DynamicTree_MoveProxy(self.raw.as_ptr(), slot, shifted(slot).into()) };
         }
         self.needs_rebuild = true;
     }
@@ -482,7 +494,7 @@ unsafe extern "C" fn ray_callback<
             id,
             user_data,
         )
-        .into_raw(input.maxFraction)
+        .into_raw()
     })
 }
 
@@ -507,7 +519,7 @@ unsafe extern "C" fn box_callback<
             id,
             user_data,
         )
-        .into_raw(input.maxFraction)
+        .into_raw()
     })
 }
 
@@ -651,6 +663,23 @@ mod tests {
         assert_eq!(stats.leaf_visits, 2);
         let stats = tree.cast_box(sweep, u64::MAX, |_, _, _| TreeCastControl::Terminate);
         assert_eq!(stats.leaf_visits, 1);
+    }
+
+    #[test]
+    fn zero_fraction_casts_can_continue_past_the_first_candidate() {
+        let aabb = box_at(0.0, 0.0);
+        let mut tree = DynamicTree::new(2);
+        let first = tree.create_proxy(aabb, 1, 10);
+        let second = tree.create_proxy(aabb, 1, 20);
+        let mut hits = Vec::new();
+
+        let ray = TreeRayCastInput::new(Vec2::ZERO, Vec2::X).with_max_fraction(0.0);
+        assert_eq!(tree.cast_ray_into(ray, 1, &mut hits).leaf_visits, 2);
+        assert!(hits.contains(&(first, 10)) && hits.contains(&(second, 20)));
+
+        let sweep = TreeBoxCastInput::new(aabb, Vec2::X).with_max_fraction(0.0);
+        assert_eq!(tree.cast_box_into(sweep, 1, &mut hits).leaf_visits, 2);
+        assert!(hits.contains(&(first, 10)) && hits.contains(&(second, 20)));
     }
 
     #[test]

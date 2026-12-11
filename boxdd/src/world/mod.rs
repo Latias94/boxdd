@@ -1,7 +1,7 @@
 //! Physics simulation [`World`], configuration ([`WorldDef`]), profiling metrics, and
 //! pull-model parallel task execution ([`StepTask`], [`TaskType`]).
 
-pub mod callbacks;
+mod callbacks;
 pub mod extras;
 
 use core::cell::Cell;
@@ -11,18 +11,23 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use boxdd_sys::ffi;
 
 use crate::core::callback_guard::{assert_not_in_callback, check_not_in_callback};
-use crate::core::global::{WORLD_SLOTS_LOCK, mark_world_created};
+use crate::core::global::{WORLD_SLOTS_LOCK, ensure_runtime_initialized};
 use crate::core::user_data::{UserDataKind, UserDataStore};
+use crate::dynamic_tree::valid_tree_capacity;
 use crate::error::{Error, Result};
 use crate::id::{BodyId, ChainId, ContactId, JointId, ShapeId, WorldToken};
-use crate::math::{Aabb, Vec2};
+use crate::math::{Aabb, Vec2, is_non_negative};
 
-pub use callbacks::{WorldCallbacks, WorldCallbacksState};
+use callbacks::WorldCallbacks;
 
 /// Maximum number of workers supported by Box2D's scheduler.
 pub const MAX_WORKERS: u32 = ffi::B2_MAX_WORKERS;
 
-/// Initial world capacity hints used to pre-size internal Box2D pools.
+const MAX_SUB_STEPS: i32 = 64;
+const MAX_RESTITUTION_ITERATIONS: i32 = ffi::B2_MAX_RESTITUTION_ITERATIONS as i32;
+
+/// Non-negative capacity hints used to pre-size Box2D pools. [`World::try_new`] checks that
+/// their combined sizes fit the native indices and allocation arithmetic.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct WorldCapacity {
@@ -32,6 +37,71 @@ pub struct WorldCapacity {
     pub dynamic_body_count: i32,
     pub contact_count: i32,
     pub arena_byte_count: i32,
+}
+
+impl WorldCapacity {
+    fn validate(self) -> Result<()> {
+        let invalid = |message| Error::invalid_argument("World::try_new", message);
+        if [
+            self.static_shape_count,
+            self.dynamic_shape_count,
+            self.static_body_count,
+            self.dynamic_body_count,
+            self.contact_count,
+            self.arena_byte_count,
+        ]
+        .into_iter()
+        .any(|count| count < 0)
+        {
+            return Err(invalid("capacity hints must be non-negative"));
+        }
+
+        // The native arrays also use signed int byte sizes when reserving or growing. Their
+        // private body, shape, and contact element types fit within 512 bytes in both ABIs.
+        const MAX_POOL_ELEMENT_BYTES: i32 = 512;
+        let pool_bytes = |count: i32| count.checked_mul(MAX_POOL_ELEMENT_BYTES);
+        let body_bytes = self
+            .static_body_count
+            .checked_add(self.dynamic_body_count)
+            .and_then(pool_bytes);
+        let shape_bytes = self
+            .static_shape_count
+            .checked_add(self.dynamic_shape_count)
+            .and_then(pool_bytes);
+        if body_bytes.is_none() || shape_bytes.is_none() || pool_bytes(self.contact_count).is_none()
+        {
+            return Err(invalid(
+                "body, shape, or contact pool size exceeds Box2D's limits",
+            ));
+        }
+        if !valid_tree_capacity(self.static_shape_count)
+            || !valid_tree_capacity(self.dynamic_shape_count)
+        {
+            return Err(invalid("shape tree capacity exceeds Box2D's limits"));
+        }
+
+        // The pair table doubles the contact count, rounds it up to a power of two, and
+        // reports its byte size as a signed int. Each entry holds one uint64_t key.
+        let pair_bytes = self
+            .contact_count
+            .checked_mul(2)
+            .and_then(|count| (count.max(32) as u32).checked_next_power_of_two())
+            .and_then(|count| count.checked_mul(size_of::<u64>() as u32));
+        if !pair_bytes.is_some_and(|bytes| i32::try_from(bytes).is_ok()) {
+            return Err(invalid("contact pair table size exceeds Box2D's limits"));
+        }
+
+        // Leave room for the arena's 64-byte alignment and 50% growth calculation.
+        if self
+            .arena_byte_count
+            .checked_add(self.arena_byte_count / 2)
+            .and_then(|bytes| bytes.checked_add(63))
+            .is_none()
+        {
+            return Err(invalid("arena size exceeds Box2D's limits"));
+        }
+        Ok(())
+    }
 }
 
 impl From<ffi::b2Capacity> for WorldCapacity {
@@ -72,7 +142,7 @@ pub struct WorldDef {
     pub gravity: Vec2,
     /// Minimum collision speed for restitution to apply (m/s).
     pub restitution_threshold: f32,
-    /// Number of restitution solver iterations.
+    /// Number of restitution solver iterations, clamped to `0..=63` at creation.
     pub restitution_iterations: i32,
     /// Enable full contact propagation in the restitution solver.
     pub enable_restitution_propagation: bool,
@@ -98,6 +168,7 @@ pub struct WorldDef {
 
 impl Default for WorldDef {
     fn default() -> Self {
+        ensure_runtime_initialized();
         let raw = unsafe { ffi::b2DefaultWorldDef() };
         Self {
             gravity: Vec2::from(raw.gravity),
@@ -201,7 +272,9 @@ impl WorldDef {
         let mut raw = unsafe { ffi::b2DefaultWorldDef() };
         raw.gravity = self.gravity.into();
         raw.restitutionThreshold = self.restitution_threshold;
-        raw.restitutionIterations = self.restitution_iterations.max(0);
+        raw.restitutionIterations = self
+            .restitution_iterations
+            .clamp(0, MAX_RESTITUTION_ITERATIONS);
         raw.enableRestitutionPropagation = self.enable_restitution_propagation;
         raw.hitEventThreshold = self.hit_event_threshold;
         raw.contactHertz = self.contact_hertz;
@@ -227,6 +300,28 @@ fn clamp_worker_count(count: u32) -> i32 {
     {
         count.clamp(1, MAX_WORKERS) as i32
     }
+}
+
+fn valid_contact_tuning(hertz: f32, damping_ratio: f32, push_speed: f32) -> bool {
+    is_non_negative(hertz) && is_non_negative(damping_ratio) && is_non_negative(push_speed)
+}
+
+fn step_sub_steps(time_step: f32, sub_steps: i32) -> Option<i32> {
+    if !is_non_negative(time_step) {
+        return None;
+    }
+    // The solver stores its sync indices in 16 bits. Keep the sum of the graph passes
+    // across all sub-steps and the capped restitution passes far below that limit.
+    let sub_steps = sub_steps.clamp(1, MAX_SUB_STEPS);
+    if time_step > 0.0 {
+        let count = sub_steps as f32;
+        let sub_step = time_step / count;
+        // Box2D computes inv_h as count * inv_dt instead of taking the reciprocal of h.
+        if !sub_step.recip().is_finite() || !(count * time_step.recip()).is_finite() {
+            return None;
+        }
+    }
+    Some(sub_steps)
 }
 
 /// Per-step timing breakdown in milliseconds returned by [`World::profile`].
@@ -381,6 +476,7 @@ impl StepTask<'_> {
     }
 
     /// Returns `true` if Box2D marked this task as a deferred side task (e.g. BVH rebuild).
+    /// [`World::step_with`] drains all tasks in the current batch before moving to the next.
     #[inline]
     #[must_use]
     pub const fn is_deferred(&self) -> bool {
@@ -401,14 +497,13 @@ impl StepTask<'_> {
 /// Owns a Box2D v3 physics simulation world.
 ///
 /// `World` is [`Send`] and `!Sync`: it may be moved between threads between simulation steps
-/// (for example stored as a standard Bevy `Resource`), while exclusive `&mut World` borrowing
-/// serializes mutations and shared `&World` allows concurrent read-only queries and handle
-/// inspection.
+/// (for example, stored behind a `Mutex`). Shared `&World` borrows allow queries and handle
+/// inspection on the owning thread. Mutations take an exclusive `&mut World` borrow.
 pub struct World {
     raw: ffi::b2WorldId,
     token: WorldToken,
     user_data: UserDataStore,
-    pub(crate) callbacks: Box<WorldCallbacks>,
+    callbacks: Box<WorldCallbacks>,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -419,46 +514,55 @@ unsafe impl Send for World {}
 
 impl World {
     /// Create a new physics world with the given configuration.
+    ///
+    /// # Panics
+    /// Panics if [`World::try_new`] returns an error.
     #[must_use]
     pub fn new(def: WorldDef) -> Self {
-        assert_not_in_callback("World::new");
-        assert!(
-            def.gravity.is_finite()
-                && def.restitution_threshold.is_finite()
-                && def.hit_event_threshold.is_finite()
-                && def.contact_hertz.is_finite()
-                && def.contact_damping_ratio.is_finite()
-                && def.contact_speed.is_finite()
-                && def.maximum_linear_speed.is_finite()
-                && def.maximum_linear_speed > 0.0,
-            "invalid WorldDef parameters"
-        );
-        debug_assert_eq!(
-            unsafe { ffi::b2IsDoublePrecision() },
-            boxdd_sys::IS_DOUBLE_PRECISION,
-            "linked Box2D precision disagrees with boxdd-sys feature"
-        );
+        Self::try_new(def).expect("failed to create Box2D world")
+    }
+
+    /// Create a physics world, checking its configuration and capacity before calling Box2D.
+    /// Returns an error if the definition is invalid, all native world slots are in use,
+    /// or the call occurs inside a Box2D callback.
+    pub fn try_new(def: WorldDef) -> Result<Self> {
+        check_not_in_callback()?;
+        ensure_runtime_initialized();
+        if !def.gravity.is_finite()
+            || !is_non_negative(def.restitution_threshold)
+            || !is_non_negative(def.hit_event_threshold)
+            || !valid_contact_tuning(
+                def.contact_hertz,
+                def.contact_damping_ratio,
+                def.contact_speed,
+            )
+            || !def.maximum_linear_speed.is_finite()
+            || def.maximum_linear_speed <= 0.0
+        {
+            return Err(Error::invalid_argument(
+                "World::try_new",
+                "invalid WorldDef parameters",
+            ));
+        }
+        def.capacity.validate()?;
         let raw_def = def.to_raw();
+        let token = WorldToken::next();
         let raw = {
             let _guard = WORLD_SLOTS_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let raw = unsafe { ffi::b2CreateWorld(&raw_def) };
-            assert!(
-                unsafe { ffi::b2World_IsValid(raw) },
-                "Box2D failed to create a world (exceeded B2_MAX_WORLDS)"
-            );
-            mark_world_created();
-            raw
+            unsafe { ffi::b2CreateWorld(&raw_def) }
         };
-        let token = WorldToken::next();
-        Self {
+        if raw.index1 == 0 {
+            return Err(Error::WorldLimitReached);
+        }
+        Ok(Self {
             raw,
             token,
             user_data: UserDataStore::default(),
             callbacks: Box::new(WorldCallbacks::new(token)),
             _not_sync: PhantomData,
-        }
+        })
     }
 
     /// Return the unique process-local token identifying this world.
@@ -470,13 +574,14 @@ impl World {
 
     /// Advance the simulation by `time_step` seconds using `sub_step_count` sub-steps (usually `4`).
     ///
-    /// Uses Box2D's built-in thread pool when `worker_count > 1`.
+    /// Uses Box2D's built-in thread pool when `worker_count > 1`. The sub-step count is clamped
+    /// to `1..=64`. Invalid durations and sub-step durations with non-finite reciprocals are ignored.
     pub fn step(&mut self, time_step: f32, sub_step_count: i32) {
         assert_not_in_callback("World::step");
-        if !time_step.is_finite() || time_step < 0.0 {
+        let Some(sub_steps) = step_sub_steps(time_step, sub_step_count) else {
             return;
-        }
-        unsafe { ffi::b2World_Step(self.raw, time_step, sub_step_count.max(1)) };
+        };
+        unsafe { ffi::b2World_Step(self.raw, time_step, sub_steps) };
         self.callbacks.resume_if_panicked();
     }
 
@@ -487,15 +592,16 @@ impl World {
     ///
     /// Every [`StepTask`] passed to `run_batch` may be executed concurrently on worker threads.
     /// Tasks left unexecuted when `run_batch` returns are automatically drained synchronously
-    /// before Box2D advances to the next stage.
+    /// before Box2D advances to the next stage. Uses the same duration checks and sub-step
+    /// limits as [`World::step`].
     pub fn step_with<F>(&mut self, time_step: f32, sub_step_count: i32, mut run_batch: F)
     where
         F: FnMut(Vec<StepTask<'_>>),
     {
         assert_not_in_callback("World::step_with");
-        if !time_step.is_finite() || time_step < 0.0 {
+        let Some(sub_steps) = step_sub_steps(time_step, sub_step_count) else {
             return;
-        }
+        };
 
         // Guard ensures that even if `run_batch` panics mid-step, Box2D finishes stepping and
         // unlocks the world before unwinding propagates.
@@ -525,19 +631,18 @@ impl World {
             }
         }
 
-        let mut batch =
-            unsafe { ffi::b2World_BeginStep(self.raw, time_step, sub_step_count.max(1)) };
+        let mut batch = unsafe { ffi::b2World_BeginStep(self.raw, time_step, sub_steps) };
         let mut guard = StepDrainGuard {
             world: self.raw,
             active: batch.count > 0,
         };
 
+        let mut done_flags = Vec::new();
         while batch.count > 0 && !batch.tasks.is_null() {
             let raw_tasks =
                 unsafe { core::slice::from_raw_parts(batch.tasks, batch.count as usize) };
-            let done_flags: Vec<AtomicBool> = (0..raw_tasks.len())
-                .map(|_| AtomicBool::new(false))
-                .collect();
+            done_flags.clear();
+            done_flags.resize_with(raw_tasks.len(), || AtomicBool::new(false));
 
             // Run the user's batch executor; catch panic only to drain any remaining unexecuted
             // tasks in THIS batch before `StepDrainGuard` drains subsequent stages.
@@ -561,6 +666,7 @@ impl World {
 
             if let Err(payload) = batch_result {
                 drop(guard);
+                self.callbacks.discard_panic();
                 std::panic::resume_unwind(payload);
             }
 
@@ -645,7 +751,7 @@ impl World {
     #[inline]
     pub fn set_restitution_threshold(&mut self, value: f32) {
         assert_not_in_callback("World::set_restitution_threshold");
-        if value.is_finite() && value >= 0.0 {
+        if is_non_negative(value) {
             unsafe { ffi::b2World_SetRestitutionThreshold(self.raw, value) };
         }
     }
@@ -660,7 +766,8 @@ impl World {
     #[inline]
     pub fn set_restitution_iterations(&mut self, iterations: i32) {
         assert_not_in_callback("World::set_restitution_iterations");
-        unsafe { ffi::b2World_SetRestitutionIterations(self.raw, iterations.max(0)) };
+        let iterations = iterations.clamp(0, MAX_RESTITUTION_ITERATIONS);
+        unsafe { ffi::b2World_SetRestitutionIterations(self.raw, iterations) };
     }
 
     #[inline]
@@ -686,7 +793,7 @@ impl World {
     #[inline]
     pub fn set_hit_event_threshold(&mut self, value: f32) {
         assert_not_in_callback("World::set_hit_event_threshold");
-        if value.is_finite() && value >= 0.0 {
+        if is_non_negative(value) {
             unsafe { ffi::b2World_SetHitEventThreshold(self.raw, value) };
         }
     }
@@ -705,13 +812,7 @@ impl World {
     #[inline]
     pub fn set_contact_tuning(&mut self, hertz: f32, damping_ratio: f32, push_speed: f32) {
         assert_not_in_callback("World::set_contact_tuning");
-        if hertz.is_finite()
-            && hertz > 0.0
-            && damping_ratio.is_finite()
-            && damping_ratio >= 0.0
-            && push_speed.is_finite()
-            && push_speed >= 0.0
-        {
+        if valid_contact_tuning(hertz, damping_ratio, push_speed) {
             unsafe { ffi::b2World_SetContactTuning(self.raw, hertz, damping_ratio, push_speed) };
         }
     }
@@ -960,6 +1061,7 @@ impl World {
     }
 
     /// Fast liveness check for a [`BodyId`].
+    /// Its 16-bit native generation can wrap after repeated reuse of the same slot.
     #[inline]
     #[must_use]
     pub fn is_body_valid(&self, id: BodyId) -> bool {
@@ -967,6 +1069,7 @@ impl World {
     }
 
     /// Fast liveness check for a [`ShapeId`].
+    /// Its 16-bit native generation can wrap after repeated reuse of the same slot.
     #[inline]
     #[must_use]
     pub fn is_shape_valid(&self, id: ShapeId) -> bool {
@@ -974,6 +1077,7 @@ impl World {
     }
 
     /// Fast liveness check for a [`JointId`].
+    /// Its 16-bit native generation can wrap after repeated reuse of the same slot.
     #[inline]
     #[must_use]
     pub fn is_joint_valid(&self, id: JointId) -> bool {
@@ -981,6 +1085,7 @@ impl World {
     }
 
     /// Fast liveness check for a [`ChainId`].
+    /// Its 16-bit native generation can wrap after repeated reuse of the same slot.
     #[inline]
     #[must_use]
     pub fn is_chain_valid(&self, id: ChainId) -> bool {
@@ -988,6 +1093,7 @@ impl World {
     }
 
     /// Fast liveness check for a [`ContactId`].
+    /// Its 32-bit native generation can wrap after repeated reuse of the same slot.
     #[inline]
     #[must_use]
     pub fn is_contact_valid(&self, id: ContactId) -> bool {
@@ -1007,15 +1113,17 @@ impl Drop for World {
         let _guard = WORLD_SLOTS_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if unsafe { ffi::b2World_IsValid(self.raw) } {
-            unsafe { ffi::b2DestroyWorld(self.raw) };
-        }
+        unsafe { ffi::b2DestroyWorld(self.raw) };
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
     use super::*;
+    use crate::{BodyDef, Circle, Polygon, Position, ShapeDef};
 
     static_assertions::assert_impl_all!(World: Send);
     static_assertions::assert_not_impl_any!(World: Sync);
@@ -1066,5 +1174,104 @@ mod tests {
         });
         let world = handle.join().unwrap();
         assert_eq!(world.gravity(), Vec2::new(0.0, -10.0));
+    }
+
+    #[test]
+    fn invalid_world_capacities_are_rejected_before_allocation() {
+        let capacities = [
+            WorldCapacity {
+                static_body_count: i32::MAX,
+                dynamic_body_count: 1,
+                ..Default::default()
+            },
+            WorldCapacity {
+                static_shape_count: i32::MAX,
+                dynamic_shape_count: 1,
+                ..Default::default()
+            },
+            WorldCapacity {
+                contact_count: i32::MAX,
+                ..Default::default()
+            },
+            WorldCapacity {
+                arena_byte_count: i32::MAX,
+                ..Default::default()
+            },
+            WorldCapacity {
+                static_body_count: -1,
+                ..Default::default()
+            },
+        ];
+        for capacity in capacities {
+            assert!(matches!(
+                World::try_new(WorldDef::default().capacity(capacity)),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn both_step_apis_reject_durations_with_overflowing_reciprocals() {
+        let mut world = World::default();
+        let body = world.create_body(BodyDef::dynamic());
+        world
+            .create_circle_shape(body, ShapeDef::default(), Circle::unit(0.5))
+            .unwrap();
+        let state = world.state_hash();
+        let time_step = f32::MIN_POSITIVE;
+        world.step(time_step, 64);
+        world.step_with(time_step, 64, |_| panic!("invalid step should be skipped"));
+        assert_eq!(world.state_hash(), state);
+
+        world.set_contact_tuning(0.0, 1.0, 2.0);
+        assert_eq!(world.contact_tuning(), (0.0, 1.0, 2.0));
+        world.set_restitution_iterations(i32::MAX);
+        world.step(1.0 / 60.0, i32::MAX);
+        assert!(world.body(body).unwrap().position().y < 0.0);
+    }
+
+    #[test]
+    fn executor_panic_drains_callbacks_before_resuming() {
+        struct CallbackPanic;
+
+        impl Drop for CallbackPanic {
+            fn drop(&mut self) {
+                panic!("panic while dropping callback payload");
+            }
+        }
+
+        let mut world = World::new(WorldDef::default().gravity(Vec2::ZERO));
+        let floor = world.create_body(BodyDef::static_body());
+        world
+            .create_polygon_shape(floor, ShapeDef::default(), Polygon::box_(4.0, 0.25))
+            .unwrap();
+        let body = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 0.65)));
+        let ball = world
+            .create_circle_shape(
+                body,
+                ShapeDef::default().enable_pre_solve_events(true),
+                Circle::unit(0.5),
+            )
+            .unwrap();
+
+        let called = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&called);
+        world.set_pre_solve_callback(move |_, _, _| {
+            observed.store(true, Ordering::Relaxed);
+            std::panic::panic_any(CallbackPanic);
+        });
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            world.step_with(1.0 / 60.0, 4, |_| panic!("executor panic"));
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"executor panic")
+        );
+        assert!(called.load(Ordering::Relaxed));
+        assert_eq!(world.shape(ball).unwrap().contact_data().len(), 1);
+
+        world.clear_pre_solve_callback();
+        world.step_with(1.0 / 60.0, 4, |_| {});
     }
 }

@@ -4,10 +4,10 @@ use boxdd_sys::ffi;
 
 use crate::core::callback_guard::assert_not_in_callback;
 use crate::core::user_data::UserDataKind;
+use crate::math::is_non_negative;
 use crate::{BodyId, ConstraintTuning, Error, JointId, Result, Transform, Vec2, World};
 
 use super::JointType;
-use super::base::is_non_negative;
 
 /// Shared access to a live joint, borrowed from its world.
 #[derive(Copy, Clone)]
@@ -103,7 +103,9 @@ impl<'w> JointRef<'w> {
         }
     }
 
-    /// Linear constraint error in metres. Mover and pogo joints report zero.
+    /// Linear constraint error in world length units, based on the joint anchors. Motion locks
+    /// measure along the locked axes of joint frame A. Box2D's prismatic and wheel diagnostics
+    /// project onto body A's local axes. Mover and pogo joints report zero.
     #[must_use]
     pub fn linear_separation(&self) -> f32 {
         match self.joint_type() {
@@ -112,7 +114,9 @@ impl<'w> JointRef<'w> {
         }
     }
 
-    /// Angular constraint error in radians. Mover and pogo joints report zero.
+    /// Angular constraint error in radians. Box2D uses the relative rotation of the bodies
+    /// for this diagnostic. Prismatic and rigid weld joints report a signed angle, while
+    /// revolute joints report the amount past an active limit. Mover and pogo joints report zero.
     #[must_use]
     pub fn angular_separation(&self) -> f32 {
         match self.joint_type() {

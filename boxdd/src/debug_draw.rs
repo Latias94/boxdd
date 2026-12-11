@@ -2,7 +2,6 @@
 
 use core::borrow::BorrowMut;
 use core::ffi::{CStr, c_char, c_void};
-use core::mem::{align_of, offset_of, size_of};
 use core::{ptr, slice};
 
 use boxdd_sys::ffi;
@@ -303,11 +302,55 @@ impl DebugDrawRecorder {
     }
 }
 
-impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> DebugDraw for DebugDrawRecorder<Buffer> {
+trait RecordCommands {
+    fn record(&mut self, capture: impl FnOnce(Option<&mut DebugDrawCmd>) -> DebugDrawCmd);
+}
+
+impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> RecordCommands for Buffer {
+    fn record(&mut self, capture: impl FnOnce(Option<&mut DebugDrawCmd>) -> DebugDrawCmd) {
+        self.borrow_mut().push(capture(None));
+    }
+}
+
+struct ReuseCommands<'a> {
+    out: &'a mut Vec<DebugDrawCmd>,
+    written: usize,
+}
+
+impl RecordCommands for ReuseCommands<'_> {
+    fn record(&mut self, capture: impl FnOnce(Option<&mut DebugDrawCmd>) -> DebugDrawCmd) {
+        if let Some(previous) = self.out.get_mut(self.written) {
+            *previous = capture(Some(previous));
+        } else {
+            self.out.push(capture(None));
+        }
+        self.written += 1;
+    }
+}
+
+impl Drop for ReuseCommands<'_> {
+    fn drop(&mut self) {
+        self.out.truncate(self.written);
+    }
+}
+
+fn record_vertices(previous: Option<&mut DebugDrawCmd>, vertices: &[Vec2]) -> Vec<Vec2> {
+    let mut buffer = match previous {
+        Some(
+            DebugDrawCmd::Polygon { vertices, .. } | DebugDrawCmd::SolidPolygon { vertices, .. },
+        ) => core::mem::take(vertices),
+        _ => Vec::new(),
+    };
+    buffer.clear();
+    buffer.extend_from_slice(vertices);
+    buffer
+}
+
+impl<Buffer: RecordCommands> DebugDraw for DebugDrawRecorder<Buffer> {
     fn draw_polygon(&mut self, transform: WorldTransform, vertices: &[Vec2], color: HexColor) {
-        self.commands.borrow_mut().push(DebugDrawCmd::Polygon {
+        self.commands.record(|previous| DebugDrawCmd::Polygon {
             transform,
-            vertices: vertices.to_vec(),
+            vertices: record_vertices(previous, vertices),
             color,
         });
     }
@@ -319,16 +362,16 @@ impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> DebugDraw for DebugDrawRecorder<Buffe
         radius: f32,
         color: HexColor,
     ) {
-        self.commands.borrow_mut().push(DebugDrawCmd::SolidPolygon {
+        self.commands.record(|previous| DebugDrawCmd::SolidPolygon {
             transform,
-            vertices: vertices.to_vec(),
+            vertices: record_vertices(previous, vertices),
             radius,
             color,
         });
     }
 
     fn draw_circle(&mut self, center: Position, radius: f32, color: HexColor) {
-        self.commands.borrow_mut().push(DebugDrawCmd::Circle {
+        self.commands.record(|_| DebugDrawCmd::Circle {
             center,
             radius,
             color,
@@ -342,7 +385,7 @@ impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> DebugDraw for DebugDrawRecorder<Buffe
         radius: f32,
         color: HexColor,
     ) {
-        self.commands.borrow_mut().push(DebugDrawCmd::SolidCircle {
+        self.commands.record(|_| DebugDrawCmd::SolidCircle {
             transform,
             center,
             radius,
@@ -351,7 +394,7 @@ impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> DebugDraw for DebugDrawRecorder<Buffe
     }
 
     fn draw_solid_capsule(&mut self, p1: Position, p2: Position, radius: f32, color: HexColor) {
-        self.commands.borrow_mut().push(DebugDrawCmd::SolidCapsule {
+        self.commands.record(|_| DebugDrawCmd::SolidCapsule {
             p1,
             p2,
             radius,
@@ -361,18 +404,15 @@ impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> DebugDraw for DebugDrawRecorder<Buffe
 
     fn draw_line(&mut self, p1: Position, p2: Position, color: HexColor) {
         self.commands
-            .borrow_mut()
-            .push(DebugDrawCmd::Line { p1, p2, color });
+            .record(|_| DebugDrawCmd::Line { p1, p2, color });
     }
 
     fn draw_transform(&mut self, transform: WorldTransform) {
-        self.commands
-            .borrow_mut()
-            .push(DebugDrawCmd::Transform(transform));
+        self.commands.record(|_| DebugDrawCmd::Transform(transform));
     }
 
     fn draw_point(&mut self, position: Position, size: f32, color: HexColor) {
-        self.commands.borrow_mut().push(DebugDrawCmd::Point {
+        self.commands.record(|_| DebugDrawCmd::Point {
             position,
             size,
             color,
@@ -380,22 +420,32 @@ impl<Buffer: BorrowMut<Vec<DebugDrawCmd>>> DebugDraw for DebugDrawRecorder<Buffe
     }
 
     fn draw_string(&mut self, position: Position, text: &str, color: HexColor) {
-        self.commands.borrow_mut().push(DebugDrawCmd::String {
-            position,
-            text: text.to_owned(),
-            color,
+        self.commands.record(|previous| {
+            let mut buffer = match previous {
+                Some(DebugDrawCmd::String { text, .. }) => core::mem::take(text),
+                _ => String::new(),
+            };
+            buffer.clear();
+            buffer.push_str(text);
+            DebugDrawCmd::String {
+                position,
+                text: buffer,
+                color,
+            }
         });
     }
 
     fn draw_bounds(&mut self, bounds: Aabb, color: HexColor) {
         self.commands
-            .borrow_mut()
-            .push(DebugDrawCmd::Bounds { bounds, color });
+            .record(|_| DebugDrawCmd::Bounds { bounds, color });
     }
 }
 
 impl World {
     /// Draw geometry and diagnostics from a shared world borrow. Callback panics resume here.
+    ///
+    /// # Panics
+    /// Panics if the options enable invalid drawing bounds.
     pub fn debug_draw<D: DebugDraw>(&self, drawer: &mut D, options: DebugDrawOptions) {
         assert_not_in_callback("World::debug_draw");
         let mut context = DrawContext {
@@ -428,10 +478,12 @@ impl World {
         recorder.into_commands()
     }
 
-    /// Collect commands, replacing the contents of `out` and reusing its capacity.
+    /// Collect commands, replacing the contents of `out` and reusing its capacity. Polygon
+    /// vertex buffers and strings are reused when a matching command recurs at the same index.
     pub fn debug_draw_collect_into(&self, options: DebugDrawOptions, out: &mut Vec<DebugDrawCmd>) {
-        out.clear();
-        let mut recorder = DebugDrawRecorder { commands: out };
+        let mut recorder = DebugDrawRecorder {
+            commands: ReuseCommands { out, written: 0 },
+        };
         self.debug_draw(&mut recorder, options);
     }
 }
@@ -447,14 +499,6 @@ unsafe fn with_drawer<D: DebugDraw>(context: *mut c_void, draw: impl FnOnce(&mut
     context.panic.catch((), || draw(context.drawer));
 }
 
-// Box2D's vertex data is borrowed only while the Rust drawer runs.
-const _: () = {
-    assert!(size_of::<Vec2>() == size_of::<ffi::b2Vec2>());
-    assert!(align_of::<Vec2>() == align_of::<ffi::b2Vec2>());
-    assert!(offset_of!(Vec2, x) == offset_of!(ffi::b2Vec2, x));
-    assert!(offset_of!(Vec2, y) == offset_of!(ffi::b2Vec2, y));
-};
-
 unsafe extern "C" fn draw_polygon<D: DebugDraw>(
     transform: ffi::b2WorldTransform,
     vertices: *const ffi::b2Vec2,
@@ -467,7 +511,7 @@ unsafe extern "C" fn draw_polygon<D: DebugDraw>(
             let vertices = if count <= 0 || vertices.is_null() {
                 &[]
             } else {
-                slice::from_raw_parts(vertices.cast::<Vec2>(), count as usize)
+                Vec2::from_ffi_slice(slice::from_raw_parts(vertices, count as usize))
             };
             drawer.draw_polygon(transform.into(), vertices, HexColor::from_raw(color));
         });
@@ -487,7 +531,7 @@ unsafe extern "C" fn draw_solid_polygon<D: DebugDraw>(
             let vertices = if count <= 0 || vertices.is_null() {
                 &[]
             } else {
-                slice::from_raw_parts(vertices.cast::<Vec2>(), count as usize)
+                Vec2::from_ffi_slice(slice::from_raw_parts(vertices, count as usize))
             };
             drawer.draw_solid_polygon(
                 transform.into(),
@@ -777,6 +821,23 @@ mod tests {
         world.debug_draw_collect_into(options.shapes(false), &mut out);
         assert!(out.is_empty());
         assert_eq!(out.capacity(), capacity);
+    }
+
+    #[test]
+    fn repeated_draws_retain_polygon_and_string_capacity() {
+        let world = scene(Position::ZERO);
+        let options = DebugDrawOptions::default().body_names(true);
+        let mut out = world.debug_draw_collect(options);
+        for command in &mut out {
+            match command {
+                DebugDrawCmd::SolidPolygon { vertices, .. } => vertices.reserve(128),
+                DebugDrawCmd::String { text, .. } => text.reserve(128),
+                _ => {}
+            }
+        }
+        world.debug_draw_collect_into(options, &mut out);
+        assert!(out.iter().any(|cmd| matches!(cmd, DebugDrawCmd::SolidPolygon { vertices, .. } if vertices.capacity() >= 128)));
+        assert!(out.iter().any(|cmd| matches!(cmd, DebugDrawCmd::String { text, .. } if text == "actor" && text.capacity() >= 128)));
     }
 
     #[test]

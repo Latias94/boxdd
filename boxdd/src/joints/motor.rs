@@ -1,5 +1,5 @@
-use super::base::is_non_negative;
 use crate::Vec2;
+use crate::math::is_non_negative;
 
 joint_definition! {
     /// Control the relative velocity and transform of two bodies.

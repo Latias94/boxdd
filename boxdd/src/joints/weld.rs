@@ -1,6 +1,6 @@
 use boxdd_sys::ffi;
 
-use super::base::is_non_negative;
+use crate::math::is_non_negative;
 
 joint_definition! {
     /// Hold two bodies together with independently tunable linear and angular stiffness.
