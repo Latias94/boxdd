@@ -10,7 +10,7 @@ use std::{
 
 type Result<Value = ()> = std::result::Result<Value, Box<dyn Error>>;
 
-const USAGE: &str = "Usage: cargo run -p xtask -- <command>
+const USAGE: &str = "Usage: cargo run --locked -p xtask -- <command>
 
   bindgen-sync             Update single- and double-precision bindings
   api-inventory [--check]  Refresh or check the public C API inventory

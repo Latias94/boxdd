@@ -58,7 +58,10 @@ fn run() -> Result<(), String> {
     );
     generate_ctest(workspace_root, &public_include, double_precision)?;
 
-    println!("cargo:rerun-if-changed={}", public_include.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        public_include.join("box2d").display()
+    );
     println!(
         "cargo:rerun-if-changed={}",
         workspace_root

@@ -12,7 +12,8 @@ const SUBMODULE: &str = "boxdd-sys/third-party/box2d";
 const INVENTORY: &str = "xtask/api-inventory.toml";
 const HEADER: &str = "\
 # Each public function is classified once. Review `planned` entries after an update.
-# `safe` uses a safe Rust API. `sys-only` keeps the C function in the raw layer.
+# `safe` has a public safe Rust wrapper or a safe Rust equivalent.
+# `sys-only` deliberately exposes the function only through raw FFI.
 # Raw allocation, snapshot, recording and replay belong to `boxdd-sys`.
 ";
 
@@ -45,7 +46,7 @@ pub fn run(root: &Path, check: bool) -> Result {
             || !removed.is_empty()
         {
             return Err(format!(
-                "{INVENTORY} must match Box2D {revision}\nunclassified: {missing:?}\nremoved: {removed:?}\nrun `cargo run -p xtask -- api-inventory` and review new entries"
+                "{INVENTORY} must match Box2D {revision}\nunclassified: {missing:?}\nremoved: {removed:?}\nrun `cargo run --locked -p xtask -- api-inventory` and review new entries"
             ).into());
         }
         for (path, double_precision) in [
@@ -57,7 +58,7 @@ pub fn run(root: &Path, check: bool) -> Result {
             let missing = missing_binding_functions(&classified, &bindings, double_precision);
             if !missing.is_empty() {
                 return Err(format!(
-                    "{path} is missing public functions from {INVENTORY}: {}\nrun `cargo run -p xtask -- bindgen-sync`",
+                    "{path} is missing public functions from {INVENTORY}: {}\nrun `cargo run --locked -p xtask -- bindgen-sync`",
                     missing.join(", ")
                 )
                 .into());

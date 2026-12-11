@@ -40,12 +40,21 @@ pub fn wasm(root: &Path) -> Result {
 }
 
 pub fn native(root: &Path) -> Result {
+    run(cargo(root).args(["test", "--locked", "-p", "xtask"]))?;
+
     for precision in PRECISION_ARGS {
         run(cargo(root)
-            .args(["test", "-p", "boxdd-abi-probe", "--test", "abi"])
+            .args(["test", "--locked", "-p", "boxdd-abi-probe", "--test", "abi"])
             .args(precision))?;
         run(cargo(root)
-            .args(["run", "-p", "boxdd-abi-probe", "--bin", "abi-ctest"])
+            .args([
+                "run",
+                "--locked",
+                "-p",
+                "boxdd-abi-probe",
+                "--bin",
+                "abi-ctest",
+            ])
             .args(precision))?;
     }
 
@@ -54,6 +63,7 @@ pub fn native(root: &Path) -> Result {
             .args([
                 "nextest",
                 "run",
+                "--locked",
                 "-p",
                 "boxdd",
                 "-p",
@@ -64,14 +74,52 @@ pub fn native(root: &Path) -> Result {
             .args(precision))?;
     }
 
-    run(cargo(root).args(["check", "--workspace", "--all-targets"]))?;
+    for features in [
+        "serde,mint,nalgebra,glam,bytemuck",
+        "double-precision,serde,mint,nalgebra,glam,bytemuck",
+    ] {
+        run(cargo(root).args([
+            "nextest",
+            "run",
+            "--locked",
+            "-p",
+            "boxdd",
+            "--features",
+            features,
+        ]))?;
+    }
+
+    run(cargo(root).args([
+        "test",
+        "--locked",
+        "--doc",
+        "-p",
+        "boxdd",
+        "-p",
+        "bevy_boxdd",
+    ]))?;
+
+    run(cargo(root).args(["check", "--locked", "--workspace", "--all-targets"]))?;
     run(cargo(root).args([
         "check",
+        "--locked",
         "-p",
         "bevy_boxdd",
         "--all-targets",
         "--all-features",
     ]))?;
+
+    for example in [
+        "falling_box",
+        "revolute_motor",
+        "queries",
+        "contact_and_sensor_events",
+        "chain_terrain",
+        "buoyancy",
+        "child_colliders",
+    ] {
+        run(cargo(root).args(["run", "--locked", "-p", "bevy_boxdd", "--example", example]))?;
+    }
 
     for precision in PRECISION_ARGS {
         panic_abort(root, precision)?;
@@ -84,6 +132,7 @@ fn panic_abort(root: &Path, precision: &[&str]) -> Result {
         cargo(root)
             .args([
                 "run",
+                "--locked",
                 "--quiet",
                 "--profile",
                 "panic-abort-probe",

@@ -44,12 +44,12 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
-      - name: ABI probe, abi-ctest, nextest, panic-abort and precision contract
-        run: cargo run -p xtask -- verify --native
+      - name: Run native verification
+        run: cargo run --locked -p xtask -- verify --native
 
       - name: Release validation with the scalar solver
         if: runner.os == 'Linux'
-        run: cargo nextest run --locked --release -p boxdd-sys --features validate,disable-simd
+        run: cargo nextest run --locked --release -p boxdd-sys -p boxdd -p bevy_boxdd --features validate,disable-simd
 
   lint:
     name: Format, lint and API inventory
@@ -73,15 +73,15 @@ jobs:
 
       - name: Clippy
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p boxdd -p boxdd-sys -p bevy_boxdd --all-targets --features double-precision -- -D warnings
-          cargo clippy -p bevy_boxdd --all-targets --all-features -- -D warnings
-          cargo clippy -p boxdd --all-targets --all-features -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p boxdd -p boxdd-sys -p bevy_boxdd --all-targets --features double-precision -- -D warnings
+          cargo clippy --locked -p bevy_boxdd --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p boxdd --all-targets --all-features -- -D warnings
 
       - name: Check API inventory and header parser
         run: |
-          cargo test -p xtask
-          cargo run -p xtask -- api-inventory --check
+          cargo test --locked -p xtask
+          cargo run --locked -p xtask -- api-inventory --check
 
       - name: Check the locked workspace
         run: cargo check --locked --workspace
@@ -138,17 +138,17 @@ jobs:
         env:
           CC_wasm32_unknown_unknown: clang
         run: |
-          cargo check --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd
-          cargo check --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd --features double-precision
+          cargo check --locked --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd
+          cargo check --locked --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd --features double-precision
 
       - name: Check WASM bindgen in both precisions
         env:
           CC_wasm32_unknown_unknown: clang
         run: |
-          cargo check --target wasm32-unknown-unknown -p boxdd-sys --features bindgen
-          cargo check --target wasm32-unknown-unknown -p boxdd-sys --features bindgen,double-precision
+          cargo check --locked --target wasm32-unknown-unknown -p boxdd-sys --features bindgen
+          cargo check --locked --target wasm32-unknown-unknown -p boxdd-sys --features bindgen,double-precision
 
       - name: Run both WebAssembly modules in Node
         env:
           CC_wasm32_unknown_unknown: clang
-        run: cargo run -p xtask -- verify-wasm
+        run: cargo run --locked -p xtask -- verify-wasm

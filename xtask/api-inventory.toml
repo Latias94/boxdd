@@ -1,5 +1,6 @@
 # Each public function is classified once. Review `planned` entries after an update.
-# `safe` uses a safe Rust API. `sys-only` keeps the C function in the raw layer.
+# `safe` has a public safe Rust wrapper or a safe Rust equivalent.
+# `sys-only` deliberately exposes the function only through raw FFI.
 # Raw allocation, snapshot, recording and replay belong to `boxdd-sys`.
 upstream_revision = "1b7aa84014e40caeb90cd80523d08f1473a2ebbc"
 
@@ -498,7 +499,7 @@ b2World_GetWorkerCount = "safe"
 b2World_IsContinuousEnabled = "safe"
 b2World_IsRestitutionPropagationEnabled = "safe"
 b2World_IsSleepingEnabled = "safe"
-b2World_IsValid = "safe"
+b2World_IsValid = "sys-only"
 b2World_IsWarmStartingEnabled = "safe"
 b2World_OverlapAABB = "safe"
 b2World_OverlapShape = "safe"

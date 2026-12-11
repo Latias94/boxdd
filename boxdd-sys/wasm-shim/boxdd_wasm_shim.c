@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 static void emit_char(char* buf, size_t size, size_t* pos, char c) {
-    if (size > 0 && *pos + 1 < size) {
+    if (buf != NULL && size > 0 && *pos + 1 < size) {
         buf[*pos] = c;
     }
     *pos += 1;
@@ -45,7 +45,7 @@ static void emit_float(char* buf, size_t size, size_t* pos, double value, int pr
         emit_str(buf, size, pos, "nan", -1);
         return;
     }
-    if (value < 0.0) {
+    if (__builtin_signbit(value)) {
         emit_char(buf, size, pos, '-');
         value = -value;
     }
