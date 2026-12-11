@@ -1,0 +1,120 @@
+//! Shared definitions for native defaults, builders, and joint creation.
+
+macro_rules! joint_definition {
+    (
+        $(#[$doc:meta])*
+        $def:ident($native:ident, $default:ident);
+        $create:ident => $native_create:ident;
+        {
+            $($(#[$field_doc:meta])* $field:ident: $ty:ident => $member:ident),* $(,)?
+        }
+        $(validate($value:ident) { $check:expr => $message:literal })?
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub struct $def {
+            /// Attached bodies, local frames, and shared constraint settings.
+            pub base: $crate::joints::JointBase,
+            $($(#[$field_doc])* pub $field: $ty,)*
+        }
+
+        impl Default for $def {
+            fn default() -> Self {
+                Self::with_defaults(None)
+            }
+        }
+
+        impl $def {
+            /// Start with Box2D's defaults and the supplied joint frames and bodies.
+            #[must_use]
+            pub fn new(base: $crate::joints::JointBase) -> Self {
+                Self::with_defaults(Some(base))
+            }
+
+            fn with_defaults(base: Option<$crate::joints::JointBase>) -> Self {
+                let raw = unsafe { boxdd_sys::ffi::$default() };
+                Self {
+                    base: base.unwrap_or_else(|| {
+                        $crate::joints::JointBase::from_native_default(raw.base)
+                    }),
+                    $($field: joint_definition!(@convert $ty, raw.$member),)*
+                }
+            }
+
+            /// Start with both joint frames at the given world point and aligned to the world axes.
+            pub fn from_world_anchor(
+                world: &$crate::World,
+                body_a: $crate::BodyId,
+                body_b: $crate::BodyId,
+                anchor: impl Into<$crate::Position>,
+            ) -> $crate::Result<Self> {
+                $crate::joints::JointBase::from_world_anchor(world, body_a, body_b, anchor)
+                    .map(Self::new)
+            }
+
+            /// Start with both joint frames at the given world point and x axes along `axis`.
+            pub fn from_world_anchor_and_axis(
+                world: &$crate::World,
+                body_a: $crate::BodyId,
+                body_b: $crate::BodyId,
+                anchor: impl Into<$crate::Position>,
+                axis: impl Into<$crate::Vec2>,
+            ) -> $crate::Result<Self> {
+                $crate::joints::JointBase::from_world_anchor_and_axis(
+                    world, body_a, body_b, anchor, axis,
+                ).map(Self::new)
+            }
+
+            $(joint_definition!(@builder $field: $ty);)*
+        }
+
+        impl $crate::World {
+            #[doc = concat!("Create a joint from a [`", stringify!($def), "`].")]
+            pub fn $create(&mut self, def: $def) -> $crate::Result<$crate::JointId> {
+                let operation = concat!("World::", stringify!($create));
+                let base = def.base.to_raw(self, operation)?;
+                $(joint_definition!(@check $ty, def.$field, operation);)*
+                $(let $value = &def;
+                if !($check) {
+                    return Err($crate::Error::invalid_argument(operation, $message));
+                })?
+
+                let raw = boxdd_sys::ffi::$native {
+                    base,
+                    $($member: joint_definition!(@convert $ty, def.$field),)*
+                    ..unsafe { boxdd_sys::ffi::$default() }
+                };
+                let joint = unsafe { boxdd_sys::ffi::$native_create(self.raw(), &raw) };
+                if joint.index1 == 0 {
+                    return Err($crate::Error::invalid_argument(operation, "joint definition rejected"));
+                }
+                Ok(self.wrap_joint(joint))
+            }
+        }
+    };
+    (@convert Vec2, $value:expr) => { $value.into() };
+    (@convert $ty:ident, $value:expr) => { $value };
+    (@check bool, $def:ident.$field:ident, $operation:ident) => {};
+    (@check $ty:ident, $def:ident.$field:ident, $operation:ident) => {
+        if !$def.$field.is_finite() {
+            return Err($crate::Error::invalid_argument(
+                $operation,
+                concat!(stringify!($field), " must be finite"),
+            ));
+        }
+    };
+    (@builder $field:ident: Vec2) => {
+        #[must_use]
+        pub fn $field(mut self, value: impl Into<$crate::Vec2>) -> Self {
+            self.$field = value.into();
+            self
+        }
+    };
+    (@builder $field:ident: $ty:ident) => {
+        #[must_use]
+        pub const fn $field(mut self, value: $ty) -> Self {
+            self.$field = value;
+            self
+        }
+    };
+}
