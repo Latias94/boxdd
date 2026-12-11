@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+const [path, precision] = process.argv.slice(2);
+assert(path && ['single', 'double'].includes(precision), 'Usage: node run.mjs <module.wasm> <single|double>');
+
+const module = await WebAssembly.compile(await readFile(path));
+const imports = WebAssembly.Module.imports(module);
+assert.equal(imports.length, 0, `Unexpected imports: ${JSON.stringify(imports)}`);
+
+const instance = await WebAssembly.instantiate(module, {});
+assert.equal(instance.exports.wasm_smoke_test(), 0);
+console.log(`WASM ${precision}: imports = ${imports.length}; stepping, casts, overlap, debug draw, pre-solve and tree callbacks passed`);
