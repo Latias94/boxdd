@@ -1,5 +1,8 @@
 use bevy_app::{App, FixedUpdate};
-use bevy_boxdd::{boxdd::Polygon, prelude::*};
+use bevy_boxdd::{
+    boxdd::{Polygon, Rot},
+    prelude::*,
+};
 use bevy_math::Vec2;
 use bevy_transform::components::Transform;
 
@@ -17,8 +20,13 @@ fn main() {
         .map(|friction| SurfaceMaterial::default().friction(friction))
         .to_vec();
     let ground = app.world_mut().spawn((RigidBody::Static, terrain)).id();
-    let (status, loops) = ChainCollider::from_polygons(&[Polygon::square(1.0)], 0.01)
-        .expect("valid terrain polygon and weld tolerance");
+    let tiles = [
+        Polygon::try_square(1.0).expect("first tile"),
+        Polygon::try_offset_box(1.0, 1.0, [2.0, 0.0], Rot::IDENTITY).expect("adjacent tile"),
+    ];
+    let (status, loops) = ChainCollider::from_polygons(&tiles, 0.01)
+        .expect("valid touching tiles and weld tolerance");
+    assert_eq!(loops.len(), 1);
     for chain in loops {
         app.world_mut()
             .spawn((RigidBody::Static, chain, Transform::from_xyz(8.0, 0.0, 0.0)));
@@ -31,7 +39,7 @@ fn main() {
         .unwrap();
     assert_eq!(hit.entity, Some(ground));
     println!(
-        "{} terrain segments, polygon union {status:?}",
+        "{} terrain segments, shared-edge contour extraction {status:?}",
         physics.world().chain(id).unwrap().segment_count()
     );
 }

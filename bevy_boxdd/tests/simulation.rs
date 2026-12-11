@@ -111,8 +111,8 @@ fn controls_are_bidirectional_and_gravity_does_not_reset_initial_velocity() {
 fn applies_persistent_forces_and_consumes_impulses_once() {
     assert_eq!(LinearImpulse::default(), LinearImpulse::new(Vec2::ZERO));
     assert_eq!(AngularImpulse::default(), AngularImpulse::new(0.0));
-    assert!(!LinearImpulse::new_sleeping(Vec2::X).wake);
-    assert!(!AngularImpulse::new_sleeping(1.0).wake);
+    assert!(!LinearImpulse::without_waking(Vec2::X).wake);
+    assert!(!AngularImpulse::without_waking(1.0).wake);
     let mut app = App::new();
     app.add_plugins(BoxddPhysicsPlugin::default().with_gravity(Vec2::ZERO));
     let entity = app
@@ -159,7 +159,7 @@ fn applies_persistent_forces_and_consumes_impulses_once() {
 }
 
 #[test]
-fn invalid_body_settings_use_creation_defaults_and_preserve_applied_tuning() {
+fn invalid_body_settings_skip_creation_and_preserve_applied_tuning() {
     let mut app = App::new();
     app.add_plugins(BoxddPhysicsPlugin::default());
     let invalid = BodySettings {
@@ -169,6 +169,11 @@ fn invalid_body_settings_use_creation_defaults_and_preserve_applied_tuning() {
         ..Default::default()
     };
     let actor = app.world_mut().spawn((RigidBody::Dynamic, invalid)).id();
+    step(&mut app, 1);
+    assert!(physics(&app).entity_body(actor).is_none());
+    app.world_mut()
+        .entity_mut(actor)
+        .insert(BodySettings::default());
     step(&mut app, 1);
     let id = physics(&app).entity_body(actor).unwrap();
     let check = |app: &App, settings: BodySettings| {
@@ -367,4 +372,153 @@ fn external_native_destruction_recreates_only_objects_still_authored_in_ecs() {
     app.world_mut().entity_mut(entity).remove::<Collider>();
     step(&mut app, 1);
     assert_eq!(physics(&app).world().counters().shape_count, 0);
+}
+
+#[test]
+fn invalid_pose_and_tiny_geometry_are_rejected_without_panics() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    let invalid = app
+        .world_mut()
+        .spawn((RigidBody::Static, Transform::from_xyz(f32::NAN, 0.0, 0.0)))
+        .id();
+    let actor = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::from_half_extents(Vec2::splat(1e-4)),
+            BuoyancyVolume {
+                half_extents: Vec2::splat(1e-4),
+                ..Default::default()
+            },
+            WindZone {
+                half_extents: Vec2::splat(1e-4),
+                ..Default::default()
+            },
+        ))
+        .id();
+    step(&mut app, 1);
+    assert!(physics(&app).entity_body(invalid).is_none());
+    assert!(physics(&app).entity_shape(actor).is_none());
+    let id = physics(&app).entity_body(actor).unwrap();
+    app.world_mut()
+        .get_mut::<Transform>(actor)
+        .unwrap()
+        .translation
+        .x = f32::NAN;
+    step(&mut app, 1);
+    assert_eq!(
+        physics(&app).world().body(id).unwrap().position(),
+        boxdd::Position::ZERO
+    );
+    *app.world_mut().get_mut::<Transform>(actor).unwrap() =
+        Transform::from_xyz(5.0, 0.0, 0.0).with_rotation(Quat::from_xyzw(0.0, 0.0, 0.0, 0.0));
+    step(&mut app, 1);
+    assert_eq!(
+        physics(&app).world().body(id).unwrap().position(),
+        boxdd::Position::ZERO
+    );
+    *app.world_mut().get_mut::<Transform>(actor).unwrap() = Transform::from_xyz(5.0, 0.0, 0.0);
+    step(&mut app, 1);
+    assert_eq!(
+        physics(&app).world().body(id).unwrap().position(),
+        boxdd::Position::new(5.0, 0.0)
+    );
+}
+
+#[test]
+fn fixed_step_uses_consumed_delta_when_timestep_changes_mid_tick() {
+    use std::time::Duration;
+    let mut app = App::new();
+    app.add_plugins((
+        bevy_time::TimePlugin,
+        BoxddPhysicsPlugin::default().with_gravity(Vec2::ZERO),
+    ));
+    app.insert_resource(Time::<Fixed>::from_duration(Duration::from_millis(20)));
+    app.insert_resource(bevy_time::TimeUpdateStrategy::ManualDuration(
+        Duration::from_millis(20),
+    ));
+    let actor = app
+        .world_mut()
+        .spawn((RigidBody::Kinematic, LinearVelocity(Vec2::X)))
+        .id();
+    app.add_systems(
+        FixedUpdate,
+        (|mut time: ResMut<Time<Fixed>>| time.set_timestep(Duration::from_millis(100)))
+            .before(BoxddPhysicsSet::Step),
+    );
+    app.update();
+    app.update();
+    assert!((app.world().get::<Transform>(actor).unwrap().translation.x - 0.02).abs() < 1e-6);
+}
+
+#[test]
+fn plugin_preserves_preinserted_resources_unless_overridden() {
+    let mut app = App::new();
+    let def = boxdd::WorldDef::default().gravity([1.0, 2.0]);
+    let world = BoxddPhysicsWorld::new(def);
+    let token = world.world().token();
+    app.insert_resource(world);
+    app.insert_resource(BoxddStepSettings { sub_steps: 7 });
+    app.insert_resource(BoxddEventInterests {
+        contacts: true,
+        ..Default::default()
+    });
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    assert_eq!(physics(&app).world().token(), token);
+    assert_eq!(app.world().resource::<BoxddStepSettings>().sub_steps, 7);
+    assert!(app.world().resource::<BoxddEventInterests>().contacts);
+    let mut configured = App::new();
+    configured.add_plugins(
+        BoxddPhysicsPlugin::default()
+            .with_world_def(def)
+            .with_gravity(Vec2::Y),
+    );
+    assert_eq!(physics(&configured).world().gravity(), boxdd::Vec2::Y);
+}
+
+#[test]
+fn custom_filtering_edits_recreate_shape_and_enable_callback() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default().with_gravity(Vec2::ZERO));
+    let called = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&called);
+    app.world_mut()
+        .resource_mut::<BoxddPhysicsWorld>()
+        .world_mut()
+        .set_custom_filter_callback(move |_, _| {
+            flag.store(true, Ordering::Relaxed);
+            false
+        });
+    let ground = app
+        .world_mut()
+        .spawn((RigidBody::Static, Collider::circle(1.0)))
+        .id();
+    let actor = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::circle(1.0),
+            Transform::from_xyz(1.9, 0.0, 0.0),
+        ))
+        .id();
+    step(&mut app, 1);
+    let old = physics(&app).entity_shape(ground).unwrap();
+    assert!(!called.load(Ordering::Relaxed));
+    app.world_mut().entity_mut(ground).insert(PhysicsMaterial {
+        enable_custom_filtering: true,
+        ..Default::default()
+    });
+    app.world_mut()
+        .get_mut::<Transform>(actor)
+        .unwrap()
+        .translation
+        .x = 1.5;
+    step(&mut app, 1);
+    assert_ne!(physics(&app).entity_shape(ground), Some(old));
+    assert!(called.load(Ordering::Relaxed));
 }

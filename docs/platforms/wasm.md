@@ -16,6 +16,6 @@ rustup target add wasm32-unknown-unknown
 cargo run -p xtask -- verify-wasm
 ```
 
-`verify-wasm` builds the same `cdylib` first with default precision and then with `double-precision`. For each build, Node asserts an empty import list, instantiates with `{}`, and passes the expected precision to `wasm_smoke_test`. The smoke test checks precision, motion, contact resolution, the state hash, chain creation, buoyancy, and callbacks, including joint force labels. [Smoke source](../../examples-wasm/wasm-smoke)
+`verify-wasm` builds the same `cdylib` first with default precision and then with `double-precision`. For each build, Node asserts an empty import list, instantiates with `{}`, and passes the expected precision to `wasm_smoke_test`. The smoke test checks precision, motion, contact resolution, the state hash, chain creation, buoyancy, and callbacks, including shared world lookups inside ray callbacks, closure friction mixers, graph colors, explosions, negative-zero formatting, and joint force labels. [Smoke source](../../examples-wasm/wasm-smoke)
 
 An application can export its own functions or add host integration such as rendering. The import list then depends on the application and its dependencies.

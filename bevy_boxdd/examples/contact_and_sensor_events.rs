@@ -1,6 +1,6 @@
 use bevy_app::{App, FixedUpdate};
 use bevy_boxdd::prelude::*;
-use bevy_ecs::prelude::*;
+use bevy_ecs::message::MessageCursor;
 use bevy_transform::components::Transform;
 
 fn main() {
@@ -43,27 +43,26 @@ fn main() {
             },
         ))
         .id();
+    let mut contact_reader = MessageCursor::<BoxddContactBeginMessage>::default();
+    let mut sensor_reader = MessageCursor::<BoxddSensorBeginMessage>::default();
+    let mut end_reader = MessageCursor::<BoxddSensorEndMessage>::default();
+    let (mut contacts, mut overlaps) = (0, 0);
+    // App::update() ages messages. Manual fixed ticks leave them in the buffer, so read by cursor.
     for _ in 0..60 {
         app.world_mut().run_schedule(FixedUpdate);
+        contacts += contact_reader.read(app.world().resource()).count();
+        overlaps += sensor_reader.read(app.world().resource()).count();
+        end_reader.clear(app.world().resource());
     }
-    let contacts = app
-        .world()
-        .resource::<Messages<BoxddContactBeginMessage>>()
-        .len();
-    let overlaps = app
-        .world()
-        .resource::<Messages<BoxddSensorBeginMessage>>()
-        .len();
     app.world_mut().despawn(actor);
     app.world_mut().run_schedule(FixedUpdate);
-    let ends = app.world().resource::<Messages<BoxddSensorEndMessage>>();
-    assert!(
-        ends.get_cursor()
-            .read(ends)
-            .any(|event| event.visitor_entity == Some(actor))
-    );
-    println!(
-        "{contacts} contact begins, {overlaps} sensor begins, {} sensor ends",
-        ends.len()
-    );
+    let mut actor_ended = false;
+    let ends = end_reader
+        .read(app.world().resource())
+        .inspect(|event| {
+            actor_ended |= event.visitor_entity == Some(actor);
+        })
+        .count();
+    assert!(actor_ended);
+    println!("{contacts} contact begins, {overlaps} sensor begins, {ends} sensor ends");
 }

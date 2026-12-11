@@ -297,6 +297,8 @@ pub(crate) struct Links {
     pub dirty_bodies: BTreeSet<Entity>,
     pub dirty_colliders: BTreeSet<Entity>,
     pub dirty_joints: HashMap<JointType, BTreeSet<Entity>>,
+    waiting_joints: EntityHashMap<Vec<(Entity, JointType)>>,
+    waiting_endpoints: HashMap<(Entity, JointType), [Option<Entity>; 2]>,
     pub velocity_input_tick: Tick,
 }
 
@@ -328,9 +330,43 @@ impl Links {
     }
 
     pub fn destroy_joint(&mut self, world: &mut World, entity: Entity, kind: JointType) {
+        self.clear_joint_wait((entity, kind));
         if let Some(id) = self.joints.remove(&(entity, kind)) {
             self.joint_entities.remove(&id);
             world.destroy_joint(id);
+        }
+    }
+
+    pub fn wait_for_joint_endpoints(
+        &mut self,
+        key: (Entity, JointType),
+        missing: [Option<Entity>; 2],
+    ) {
+        for endpoint in missing.into_iter().flatten() {
+            self.waiting_joints.entry(endpoint).or_default().push(key);
+        }
+        self.waiting_endpoints.insert(key, missing);
+    }
+
+    pub fn clear_joint_wait(&mut self, key: (Entity, JointType)) {
+        if let Some(missing) = self.waiting_endpoints.remove(&key) {
+            for endpoint in missing.into_iter().flatten() {
+                if let Some(waiters) = self.waiting_joints.get_mut(&endpoint) {
+                    waiters.retain(|&waiter| waiter != key);
+                    if waiters.is_empty() {
+                        self.waiting_joints.remove(&endpoint);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn retry_waiting_joints(&mut self, endpoint: Entity) {
+        if let Some(waiters) = self.waiting_joints.remove(&endpoint) {
+            for (entity, kind) in waiters {
+                self.clear_joint_wait((entity, kind));
+                self.dirty_joints.entry(kind).or_default().insert(entity);
+            }
         }
     }
 }

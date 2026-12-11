@@ -269,3 +269,120 @@ fn reparenting_invalid_geometry_retires_old_shape_and_chain() {
     assert!(!world.is_shape_valid(segment));
     assert!(!world.is_chain_valid(chain));
 }
+
+#[test]
+fn prepare_reconciles_changes_made_during_resource_scope() {
+    for action in 0..3 {
+        let mut app = scene();
+        let root = app
+            .world_mut()
+            .spawn((RigidBody::Static, Collider::circle(0.5)))
+            .id();
+        let actor = app.world_mut().spawn(RigidBody::Dynamic).id();
+        let joint = app.world_mut().spawn(FilterJoint::new(root, actor)).id();
+        step(&mut app);
+        let body_id = physics(&app).entity_body(root).unwrap();
+        let shape_id = physics(&app).entity_shape(root).unwrap();
+        let joint_id = physics(&app)
+            .entity_joint(joint, JointType::Filter)
+            .unwrap();
+        app.world_mut()
+            .resource_scope(|world, _: Mut<BoxddPhysicsWorld>| match action {
+                0 => {
+                    world.despawn(root);
+                }
+                1 => {
+                    world.entity_mut(root).remove::<RigidBody>();
+                }
+                _ => {
+                    world.entity_mut(root).insert(Disabled);
+                }
+            });
+        step(&mut app);
+        let world = physics(&app);
+        assert!(!world.is_body_valid(body_id));
+        assert!(!world.is_shape_valid(shape_id));
+        assert!(!world.is_joint_valid(joint_id));
+    }
+}
+
+#[test]
+fn custom_disabling_components_reconcile_and_reenable_bindings() {
+    #[derive(Component)]
+    struct Paused;
+    let mut app = scene();
+    let component = app.world_mut().register_component::<Paused>();
+    app.world_mut()
+        .resource_mut::<bevy_ecs::entity_disabling::DefaultQueryFilters>()
+        .register_disabling_component(component);
+    let root = app
+        .world_mut()
+        .spawn((RigidBody::Static, Collider::circle(0.5)))
+        .id();
+    let actor = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let child = app
+        .world_mut()
+        .spawn((
+            ChildOf(root),
+            Collider::circle(0.5),
+            ChainCollider::open([Vec2::X, Vec2::NEG_X]),
+        ))
+        .id();
+    let joint = app.world_mut().spawn(FilterJoint::new(root, actor)).id();
+    step(&mut app);
+    for entity in [root, child, joint] {
+        app.world_mut().entity_mut(entity).insert(Paused);
+    }
+    step(&mut app);
+    {
+        let world = physics(&app);
+        assert!(world.entity_body(root).is_none());
+        assert!(world.entity_shape(child).is_none());
+        assert!(world.entity_chain(child).is_none());
+        assert!(world.entity_joint(joint, JointType::Filter).is_none());
+    }
+    for entity in [root, child, joint] {
+        app.world_mut().entity_mut(entity).remove::<Paused>();
+    }
+    step(&mut app);
+    let world = physics(&app);
+    assert!(world.entity_body(root).is_some());
+    assert!(world.entity_shape(child).is_some());
+    assert!(world.entity_chain(child).is_some());
+    assert!(world.entity_joint(joint, JointType::Filter).is_some());
+}
+
+#[test]
+fn prepare_reconciles_independent_collider_and_joint_removals_in_resource_scope() {
+    let mut app = scene();
+    let a = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::circle(0.5),
+            ChainCollider::open([Vec2::X, Vec2::NEG_X]),
+        ))
+        .id();
+    let b = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let joint = app.world_mut().spawn(FilterJoint::new(a, b)).id();
+    step(&mut app);
+    let (shape, chain, constraint) = {
+        let world = physics(&app);
+        (
+            world.entity_shape(a).unwrap(),
+            world.entity_chain(a).unwrap(),
+            world.entity_joint(joint, JointType::Filter).unwrap(),
+        )
+    };
+    app.world_mut()
+        .resource_scope(|world, _: Mut<BoxddPhysicsWorld>| {
+            world.entity_mut(a).remove::<(Collider, ChainCollider)>();
+            world.despawn(joint);
+        });
+    step(&mut app);
+    let world = physics(&app);
+    assert!(world.entity_body(a).is_some());
+    assert!(!world.is_shape_valid(shape));
+    assert!(!world.is_chain_valid(chain));
+    assert!(!world.is_joint_valid(constraint));
+}

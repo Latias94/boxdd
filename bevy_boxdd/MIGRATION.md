@@ -1,4 +1,4 @@
-# Migrating to the Box2D 3.3-dev Bevy integration
+# Migrating from 0.6 to 0.7 (Box2D 3.3-dev)
 
 | Previous API | Replacement |
 | --- | --- |
@@ -9,9 +9,23 @@
 | `PhysicsMaterial` surface fields | `PhysicsMaterial::surface` uses `boxdd::SurfaceMaterial` |
 | `JointDescriptor` and `JointKind` | A typed joint component with `JointConfig` and body-local frames |
 | `BoxddBody`, `BoxddShape`, and `BoxddJoint` handle components | `entity_body`, `entity_shape`, and `entity_joint` lookups on `BoxddPhysicsWorld` |
+| `BoxddStepSettings::sub_step_count` | `BoxddStepSettings::sub_steps` |
+| `BoxddErrorMessage` and `BoxddErrorPolicy` | Invalid authored definitions log warnings and retain valid bindings or skip creation |
+| `CompletedStep` | Systems ordered after `BoxddPhysicsSet::Writeback` |
+| `LinearImpulse::new_sleeping`, `AngularImpulse::new_sleeping` | `without_waking` |
+| `JointConfig::at_world_anchor` returning `Option` | `boxdd::Result<JointConfig>` |
+| `World::create_body` | `World::try_create_body` for recoverable errors, or `create_body` for the panicking convenience API |
 | `BoxddJointEventMessage` | `BoxddJointMessage` |
 | `TransformSyncMode` | Edit poses before `Prepare` and read the simulated `Transform` after `Writeback` |
 | `BoxddPhysicsSet::Validate`, `Reconcile`, and the intermediate synchronization sets | `Prepare`, `Rebase`, `Step`, and `Writeback` |
+
+The default fixed rate changes from 60 Hz to Bevy’s `Time<Fixed>` default of 64 Hz. To preserve 60 Hz, insert a fixed clock before running the app:
+
+```rust
+use bevy_time::{Fixed, Time};
+app.insert_resource(Time::<Fixed>::from_hz(60.0));
+```
+ The step uses the consumed fixed delta when available.
 
 Use local anchors when creating joint entities. For a Bevy-space anchor, call `JointConfig::at_world_anchor(&physics.world(), ...)` after both bodies have been prepared. Use `MotionLockJoint` for per-axis linear locks and `BodySettings::fixed_rotation` to lock a body's rotation. Joint components remap body entities when cloned with Bevy's entity mapper.
 
@@ -19,6 +33,6 @@ Save game state using application-owned ECS data in place of the removed snapsho
 
 Velocity components carry both authored input and simulation output. Write a new value to set velocity once. Use `ExternalForce` or `ExternalTorque` for a persistent force. To access render-independent debug geometry, call `debug_draw_collect` from a shared resource borrow.
 
-Propagate the `Result` from `ChainCollider::from_polygons` before unpacking the status and contours. Open chains accept two or more points, and closed loops accept three or more counterclockwise points. Default impulses wake the body. Set `wake` to `false` or use `new_sleeping` for an impulse that only applies when the body is awake.
+Propagate the `Result` from `ChainCollider::from_polygons` before unpacking the status and contours. Open chains accept two or more points, and closed loops accept three or more points (counterclockwise outer contours, clockwise cavities). Default impulses wake the body. Set `wake` to `false` or use `without_waking` for an impulse that only applies when the body is awake.
 
 Use `local_transform(origin)` and `local_point(origin)` on spatial messages to project the recorded absolute coordinates into your current frame. Move gizmo visibility and line settings to `BoxddGizmoConfigGroup` in Bevy's `GizmoConfigStore`.

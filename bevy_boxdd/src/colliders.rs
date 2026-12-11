@@ -1,6 +1,4 @@
-use bevy_ecs::{
-    entity_disabling::Disabled, lifecycle::HookContext, prelude::*, world::DeferredWorld,
-};
+use bevy_ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld};
 use bevy_transform::components::Transform;
 use boxdd::{
     BodyId, Capsule, ChainDef, ChainId, Circle, Error, Polygon, Segment, ShapeId, SurfaceMaterial,
@@ -85,13 +83,39 @@ type ColliderInputs<'a> = (
 pub(crate) fn prepare_colliders(
     mut physics: ResMut<BoxddPhysicsWorld>,
     changed: Query<Entity, ChangedColliders>,
-    colliders: Query<ColliderInputs, (HasCollider, Without<Disabled>)>,
+    colliders: Query<(Entity, ColliderInputs), HasCollider>,
+    shapes: Query<(), With<Collider>>,
+    chains: Query<(), With<ChainCollider>>,
 ) {
     let (world, links) = physics.parts_mut();
+    let inactive: Vec<_> = links
+        .shapes
+        .keys()
+        .copied()
+        .filter(|&entity| !shapes.contains(entity))
+        .collect();
+    for entity in inactive {
+        destroy_shape(world, links, entity);
+    }
+    let inactive: Vec<_> = links
+        .chains
+        .keys()
+        .copied()
+        .filter(|&entity| !chains.contains(entity))
+        .collect();
+    for entity in inactive {
+        destroy_chain(world, links, entity);
+    }
     let mut dirty = std::mem::take(&mut links.dirty_colliders);
     dirty.extend(changed.iter());
+    dirty.extend(colliders.iter().filter_map(|(entity, (shape, chain, ..))| {
+        ((shape.is_some() && !links.shapes.contains_key(&entity))
+            || (chain.is_some() && !links.chains.contains_key(&entity)))
+        .then_some(entity)
+    }));
     for entity in dirty {
-        let Ok((collider, chain, material, transform, parent, rigid_body)) = colliders.get(entity)
+        let Ok((_, (collider, chain, material, transform, parent, rigid_body))) =
+            colliders.get(entity)
         else {
             continue;
         };
@@ -109,7 +133,26 @@ pub(crate) fn prepare_colliders(
         };
         let local = match transform {
             Some(value) if !on_body => {
-                LocalPose::new(native(value.translation.truncate()), rotation(value))
+                let xy = value.translation.truncate();
+                let Some(rotation) = rotation(value.rotation).filter(|_| xy.is_finite()) else {
+                    log::warn!("Collider on {entity}: invalid local transform");
+                    if links
+                        .shapes
+                        .get(&entity)
+                        .is_some_and(|entry| entry.body != body)
+                    {
+                        destroy_shape(world, links, entity);
+                    }
+                    if links
+                        .chains
+                        .get(&entity)
+                        .is_some_and(|entry| entry.body != body)
+                    {
+                        destroy_chain(world, links, entity);
+                    }
+                    continue;
+                };
+                LocalPose::new(native(xy), rotation)
             }
             _ => LocalPose::IDENTITY,
         };
@@ -154,6 +197,7 @@ fn sync_shape(
         && entry.pose == pose
         && entry.geometry == *geometry
         && entry.material.is_sensor == material.is_sensor
+        && entry.material.enable_custom_filtering == material.enable_custom_filtering
     {
         let old = entry.material;
         if old == material {
@@ -213,17 +257,8 @@ fn sync_shape(
             half_extents,
             radius,
         } => {
-            if !half_extents.is_finite()
-                || half_extents.min_element() <= 0.0
-                || !nonnegative(radius)
-            {
-                return Err(Error::invalid_argument(
-                    "Collider::Rectangle",
-                    "invalid half extents or radius",
-                ));
-            }
-            let polygon =
-                Polygon::rounded_box(half_extents.x, half_extents.y, radius).transformed(pose);
+            let polygon = Polygon::try_rounded_box(half_extents.x, half_extents.y, radius)?
+                .try_transformed(pose)?;
             world.create_polygon_shape(body, def, polygon)?
         }
         Collider::ConvexPolygon { points, radius } => {
@@ -279,7 +314,7 @@ fn sync_chain(
             }
             let mut chain = world.try_chain_mut(entry.id)?;
             if let [uniform] = collider.materials.as_slice() {
-                chain.set_all_surface_materials(*uniform);
+                chain.set_all_surface_materials(*uniform)?;
             } else {
                 for (index, &material) in collider.materials.iter().enumerate() {
                     chain.set_surface_material(index, material)?;

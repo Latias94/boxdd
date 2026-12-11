@@ -1,14 +1,19 @@
 //! Fixed update scheduling and world creation.
 
 use bevy_app::{App, FixedUpdate, Plugin};
-use bevy_ecs::{entity_disabling::Disabled, prelude::*};
+use bevy_ecs::{
+    entity_disabling::Disabled,
+    prelude::*,
+    system::{ParamBuilder, QueryParamBuilder, SystemParamBuilder},
+};
 use bevy_math::Vec2;
 use bevy_time::{Fixed, Time};
 use bevy_transform::components::Transform;
 use boxdd::WorldDef;
 
 use crate::{
-    bodies, colliders, effects,
+    bodies::{self, BodyPositions},
+    colliders, effects,
     joints::{self, *},
     math::native,
     messages::{self, *},
@@ -46,12 +51,19 @@ impl Default for BoxddStepSettings {
 pub struct BoxddPhysicsPlugin {
     gravity: Option<Vec2>,
     worker_count: Option<u32>,
-    settings: BoxddStepSettings,
+    world_def: Option<WorldDef>,
+    settings: Option<BoxddStepSettings>,
     length_units_per_meter: Option<f32>,
     event_interests: Option<BoxddEventInterests>,
 }
 
 impl BoxddPhysicsPlugin {
+    /// Configures the native world. Gravity and worker-count overrides take precedence.
+    pub fn with_world_def(mut self, def: WorldDef) -> Self {
+        self.world_def = Some(def);
+        self
+    }
+
     pub fn with_gravity(mut self, gravity: Vec2) -> Self {
         self.gravity = Some(gravity);
         self
@@ -63,7 +75,7 @@ impl BoxddPhysicsPlugin {
     }
 
     pub const fn with_sub_steps(mut self, sub_steps: i32) -> Self {
-        self.settings.sub_steps = sub_steps;
+        self.settings = Some(BoxddStepSettings { sub_steps });
         self
     }
 
@@ -88,21 +100,31 @@ impl Plugin for BoxddPhysicsPlugin {
         {
             panic!("configure Box2D length units before initializing Box2D: {error}");
         }
-        let mut def = WorldDef::default();
-        if let Some(gravity) = self.gravity {
-            def.gravity = native(gravity);
+        if self.world_def.is_some()
+            || self.gravity.is_some()
+            || self.worker_count.is_some()
+            || !app.world().contains_resource::<BoxddPhysicsWorld>()
+        {
+            let mut def = self.world_def.unwrap_or_default();
+            if let Some(gravity) = self.gravity {
+                def.gravity = native(gravity);
+            }
+            if let Some(count) = self.worker_count {
+                def.worker_count = count;
+            }
+            let mut physics = BoxddPhysicsWorld::new(def);
+            if let Some(origin) = app.world().get_resource::<BoxddWorldOrigin>() {
+                physics.origin = origin.active();
+            }
+            app.insert_resource(physics);
         }
-        if let Some(count) = self.worker_count {
-            def.worker_count = count;
+        if let Some(settings) = self.settings {
+            app.insert_resource(settings);
         }
-        let mut physics = BoxddPhysicsWorld::new(def);
-        if let Some(origin) = app.world().get_resource::<BoxddWorldOrigin>() {
-            physics.origin = origin.active();
-        }
-        app.insert_resource(physics)
-            .insert_resource(self.settings)
+        app.init_resource::<BoxddStepSettings>()
             .init_resource::<Time<Fixed>>()
             .init_resource::<BoxddEventInterests>()
+            .init_resource::<BodyPositions>()
             .init_resource::<VolumeCenters>()
             .add_message::<BoxddBodyMoveMessage>()
             .add_message::<BoxddContactBeginMessage>()
@@ -149,7 +171,19 @@ impl Plugin for BoxddPhysicsPlugin {
                 .chain()
                 .in_set(BoxddPhysicsSet::Prepare),
         )
-        .add_systems(FixedUpdate, origin::rebase.in_set(BoxddPhysicsSet::Rebase))
+        .add_systems(
+            FixedUpdate,
+            (
+                ParamBuilder,
+                ParamBuilder,
+                ParamBuilder,
+                ParamBuilder,
+                QueryParamBuilder::new(origin::allow_disabling),
+                QueryParamBuilder::new(origin::allow_disabling),
+            )
+                .build_system(origin::rebase)
+                .in_set(BoxddPhysicsSet::Rebase),
+        )
         .add_systems(FixedUpdate, messages::step.in_set(BoxddPhysicsSet::Step))
         .add_systems(
             FixedUpdate,
@@ -187,7 +221,14 @@ fn entity_enabled(event: On<Remove, Disabled>, physics: Option<ResMut<BoxddPhysi
     }
 }
 
-fn transform_removed(event: On<Remove, Transform>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
+fn transform_removed(
+    event: On<Remove, Transform>,
+    physics: Option<ResMut<BoxddPhysicsWorld>>,
+    positions: Option<ResMut<BodyPositions>>,
+) {
+    if let Some(mut positions) = positions {
+        positions.0.remove(&event.entity);
+    }
     if let Some(mut physics) = physics {
         physics.remove_body(event.entity);
         physics.links.dirty_colliders.insert(event.entity);

@@ -17,7 +17,7 @@ use boxdd::{BodyDef, Circle, Position, ShapeDef, World, WorldDef};
 
 fn main() -> boxdd::Result<()> {
     let mut world = World::try_new(WorldDef::default().gravity([0.0, -9.8]))?;
-    let body = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 2.0)));
+    let body = world.try_create_body(BodyDef::dynamic().position(Position::new(0.0, 2.0)))?;
     world.create_circle_shape(body, ShapeDef::default(), Circle::unit(0.5))?;
 
     world.step(1.0 / 60.0, 4);
@@ -31,6 +31,13 @@ fn main() -> boxdd::Result<()> {
 Create worlds with `World::try_new` to handle configuration errors or exhausted world slots, or use `World::new` and `World::default`. Store the IDs returned by creation, then borrow views as needed. `world.body(id)`, spatial queries, and debug drawing borrow `&World`. Changes require `&mut World`. `World: Send` lets you move the world to another thread between steps. `World` is `!Sync`.
 
 ## Physics APIs
+
+- Use `World::try_create_body` and `Polygon::try_box`, `try_square`, `try_rounded_box`, `try_offset_box`, or `try_offset_rounded_box` for fallible author input. `World::create_body` and the corresponding polygon convenience constructors panic on invalid definitions.
+- Configure contact stiffness, damping, and push speed with `ContactTuning` on `WorldDef`. Body and world builders use `enable_sleeping`; the world speed limit is `max_linear_speed`.
+- Create joint definitions with `JointBase::new(body_a, body_b)` and `*JointDef::new(base)`, or the world-anchor constructors. Joint definitions require explicit endpoints.
+- Spatial query and debug-draw callbacks can read the same `&World`, including looking up the hit shape. Friction and restitution mixers accept capturing closures. `Filter::should_collide` evaluates group and mask rules; `ShapeRef::user_material_id` and `ShapeMut::set_user_material_id` expose mixer IDs.
+- `DynamicTree::overlap_aabb_unfiltered` and `overlap_aabb_unfiltered_into` bypass category masks. `HexColor::graph_color` retrieves the solver graph palette. `DebugDrawRecorder` collects native commands.
+- Bevy reconciles bindings after lifecycle changes, retains absolute positions across disabling and native-world replacement, and streams debug draw directly into gizmos without intermediate command allocation. Configure the world with `with_world_def`, use `without_waking` for non-waking impulses, and propagate the `Result` from `JointConfig::at_world_anchor`. Cast hits carry `world_point` and `origin` for reprojection.
 
 - Ten joint types include distance, filter, motion lock, motor, mover, pogo, prismatic, revolute, weld, and wheel.
 - `World::step_with` gives your executor batches of `StepTask`s to run. `World::step` uses Box2D's scheduler.

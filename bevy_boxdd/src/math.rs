@@ -14,8 +14,13 @@ pub(crate) fn nonnegative(value: f32) -> bool {
     value.is_finite() && value >= 0.0
 }
 
-pub(crate) fn rotation(transform: &Transform) -> Rot {
-    Rot::from_radians(transform.rotation.to_euler(EulerRot::XYZ).2)
+pub(crate) fn rotation(value: Quat) -> Option<Rot> {
+    let length = value.length();
+    if !length.is_finite() || length <= 0.0 {
+        return None;
+    }
+    let rotation = Rot::from_radians((value / length).to_euler(EulerRot::XYZ).2);
+    rotation.is_valid().then_some(rotation)
 }
 
 pub(crate) fn project(point: Position, origin: Position) -> Vec2 {

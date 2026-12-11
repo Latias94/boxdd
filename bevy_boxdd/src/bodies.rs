@@ -1,10 +1,10 @@
 use bevy_ecs::{
-    change_detection::Tick, entity_disabling::Disabled, lifecycle::HookContext, prelude::*,
+    change_detection::Tick, entity::EntityHashMap, lifecycle::HookContext, prelude::*,
     system::SystemChangeTick, world::DeferredWorld,
 };
 use bevy_math::{Quat, Vec2};
 use bevy_transform::components::Transform;
-use boxdd::{BodyDef, BodyId, Position};
+use boxdd::{BodyDef, BodyId, BodyMut, BodyType, Position, WorldTransform};
 
 use crate::{
     AngularImpulse, AngularVelocity, BodySettings, BoxddPhysicsWorld, BoxddWorldOrigin,
@@ -17,15 +17,69 @@ pub(crate) struct BodyBinding {
     settings: BodySettings,
     fresh: bool,
     // The 2D pose last published by writeback or accepted from ECS in Prepare.
-    last_published: BodyPose,
+    pub(crate) last_published: BodyPose,
     linear_written: Option<Tick>,
     angular_written: Option<Tick>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct BodyPose {
-    xy: Vec2,
+pub(crate) struct BodyPose {
+    pub xy: Vec2,
     rotation: Quat,
+}
+
+impl BodyPose {
+    pub(crate) fn edited_native(
+        self,
+        previous: Self,
+        current: WorldTransform,
+        origin: Position,
+    ) -> Option<WorldTransform> {
+        let position = if self.xy == previous.xy {
+            current.p
+        } else {
+            origin + native(self.xy)
+        };
+        let rotation = if self.rotation == previous.rotation {
+            current.q
+        } else {
+            rotation(self.rotation)?
+        };
+        position
+            .is_finite()
+            .then_some(WorldTransform::new(position, rotation))
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct BodyPositions(pub EntityHashMap<BodyPosition>);
+
+pub(crate) struct BodyPosition {
+    pub absolute: Position,
+    pub projected: Vec2,
+}
+
+impl BodyPositions {
+    pub(crate) fn absolute(&self, entity: Entity, local: Vec2, origin: Position) -> Position {
+        self.0
+            .get(&entity)
+            .filter(|saved| saved.projected == local)
+            .map_or_else(|| origin + native(local), |saved| saved.absolute)
+    }
+}
+
+pub(crate) fn teleport(body: &mut BodyMut<'_>, target: WorldTransform) -> bool {
+    if body.body_type() != BodyType::Dynamic {
+        body.wake_touching();
+    }
+    body.set_transform(target.p, target.q);
+    if body.transform() != target {
+        return false;
+    }
+    if body.body_type() == BodyType::Dynamic {
+        body.set_awake(true);
+    }
+    true
 }
 
 impl From<&Transform> for BodyPose {
@@ -38,6 +92,9 @@ impl From<&Transform> for BodyPose {
 }
 
 pub(crate) fn remove_body(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut positions) = world.get_resource_mut::<BodyPositions>() {
+        positions.0.remove(&context.entity);
+    }
     if let Some(mut physics) = world.get_resource_mut::<BoxddPhysicsWorld>() {
         physics.remove_body(context.entity);
         // A collider on this entity may now belong to its parent body.
@@ -62,12 +119,10 @@ pub(crate) fn parent_removed(
 }
 
 type BodyChanges = (
-    With<RigidBody>,
     Or<(
         Changed<RigidBody>,
         Changed<Transform>,
         Changed<BodySettings>,
-        Changed<ChildOf>,
     )>,
 );
 type BodyInputs<'a> = (
@@ -75,15 +130,15 @@ type BodyInputs<'a> = (
     Ref<'a, RigidBody>,
     Ref<'a, Transform>,
     Option<Ref<'a, BodySettings>>,
-    Option<Ref<'a, ChildOf>>,
     Option<&'a Children>,
 );
 
 pub(crate) fn prepare_bodies(
     mut physics: ResMut<BoxddPhysicsWorld>,
     origin: Option<Res<BoxddWorldOrigin>>,
-    changed: Query<BodyInputs, (BodyChanges, Without<Disabled>)>,
-    bodies: Query<BodyInputs, Without<Disabled>>,
+    mut positions: ResMut<BodyPositions>,
+    changed: Query<BodyInputs, (BodyChanges, Without<ChildOf>)>,
+    bodies: Query<BodyInputs, Without<ChildOf>>,
 ) {
     let full_sync = std::mem::take(&mut physics.needs_full_sync);
     if full_sync {
@@ -93,12 +148,24 @@ pub(crate) fn prepare_bodies(
             .map_or(Position::ZERO, BoxddWorldOrigin::active);
     }
     physics.forget_destroyed();
+    let inactive: Vec<_> = physics
+        .links
+        .bodies
+        .keys()
+        .copied()
+        .filter(|&entity| !bodies.contains(entity))
+        .collect();
+    for entity in inactive {
+        physics.remove_body(entity);
+        physics.links.dirty_colliders.insert(entity);
+    }
     let origin = physics.origin;
     let mut dirty = std::mem::take(&mut physics.links.dirty_bodies);
-    if full_sync {
-        dirty.extend(bodies.iter().map(|(entity, ..)| entity));
-    } else {
-        for (entity, kind, transform, settings, parent, _) in &changed {
+    dirty.extend(bodies.iter().filter_map(|(entity, ..)| {
+        (!physics.links.bodies.contains_key(&entity)).then_some(entity)
+    }));
+    if !full_sync {
+        for (entity, kind, transform, settings, _) in &changed {
             if kind.is_changed()
                 || physics
                     .links
@@ -106,20 +173,15 @@ pub(crate) fn prepare_bodies(
                     .get(&entity)
                     .is_none_or(|body| body.last_published != BodyPose::from(&*transform))
                 || settings.is_some_and(|v| v.is_changed())
-                || parent.is_some_and(|v| v.is_changed())
             {
                 dirty.insert(entity);
             }
         }
     }
     for entity in dirty {
-        let Ok((_, kind, transform, settings, parent, children)) = bodies.get(entity) else {
+        let Ok((_, kind, transform, settings, children)) = bodies.get(entity) else {
             continue;
         };
-        if parent.is_some() {
-            physics.remove_body(entity);
-            continue;
-        }
         let (world, links) = physics.parts_mut();
         let settings = settings.as_deref().copied().unwrap_or_default();
         let settings = (settings.gravity_scale.is_finite()
@@ -140,24 +202,29 @@ pub(crate) fn prepare_bodies(
                 body.set_type((*kind).into());
             }
             if input != entry.last_published {
-                let current = body.transform();
-                let position = if input.xy == entry.last_published.xy {
-                    current.p
+                if let Some(target) =
+                    input.edited_native(entry.last_published, body.transform(), origin)
+                    && teleport(&mut body, target)
+                {
+                    entry.last_published = input;
+                    positions.0.insert(
+                        entity,
+                        BodyPosition {
+                            absolute: target.p,
+                            projected: input.xy,
+                        },
+                    );
                 } else {
-                    origin + native(input.xy)
-                };
-                let rotation = if input.rotation == entry.last_published.rotation {
-                    current.q
-                } else {
-                    rotation(&transform)
-                };
-                body.set_transform(position, rotation);
-                entry.last_published = input;
+                    log::warn!("RigidBody on {entity}: rejected transform");
+                }
             }
             if let Some(settings) = settings {
                 let old = entry.settings;
                 if old.gravity_scale != settings.gravity_scale {
                     body.set_gravity_scale(settings.gravity_scale);
+                    if body.body_type() == BodyType::Dynamic {
+                        body.set_awake(true);
+                    }
                 }
                 if old.linear_damping != settings.linear_damping {
                     body.set_linear_damping(settings.linear_damping);
@@ -177,18 +244,36 @@ pub(crate) fn prepare_bodies(
                 entry.settings = settings;
             }
         } else {
-            let settings = settings.unwrap_or_default();
-            let id = world.create_body(
+            let Some(settings) = settings else { continue };
+            let position = positions.absolute(entity, input.xy, origin);
+            let Some(rotation) = rotation(input.rotation).filter(|_| position.is_finite()) else {
+                log::warn!("RigidBody on {entity}: invalid position or rotation");
+                continue;
+            };
+            let id = match world.try_create_body(
                 BodyDef::default()
                     .body_type((*kind).into())
-                    .position(origin + native(input.xy))
-                    .rotation(rotation(&transform))
+                    .position(position)
+                    .rotation(rotation)
                     .gravity_scale(settings.gravity_scale)
                     .linear_damping(settings.linear_damping)
                     .angular_damping(settings.angular_damping)
-                    .enable_sleep(settings.sleep_enabled)
+                    .enable_sleeping(settings.sleep_enabled)
                     .is_bullet(settings.bullet)
                     .fixed_rotation(settings.fixed_rotation),
+            ) {
+                Ok(id) => id,
+                Err(error) => {
+                    log::warn!("RigidBody on {entity}: {error}");
+                    continue;
+                }
+            };
+            positions.0.insert(
+                entity,
+                BodyPosition {
+                    absolute: position,
+                    projected: input.xy,
+                },
             );
             links.bodies.insert(
                 entity,
@@ -202,6 +287,7 @@ pub(crate) fn prepare_bodies(
                 },
             );
             links.body_entities.insert(id, entity);
+            links.retry_waiting_joints(entity);
             links.dirty_colliders.insert(entity);
             if let Some(children) = children {
                 links.dirty_colliders.extend(children.iter());
@@ -282,6 +368,7 @@ type BodyOutputs<'a> = (
 
 pub(crate) fn writeback(
     mut physics: ResMut<BoxddPhysicsWorld>,
+    mut positions: ResMut<BodyPositions>,
     tick: SystemChangeTick,
     mut bodies: Query<BodyOutputs, With<RigidBody>>,
 ) {
@@ -296,13 +383,22 @@ pub(crate) fn writeback(
             continue;
         };
         // Only defer writeback for an authored change to the 2D pose.
-        if BodyPose::from(&*transform) == entry.last_published {
+        if BodyPose::from(&*transform) == entry.last_published
+            && body.position().checked_relative_to(origin).is_some()
+        {
             let mut desired = pose(body.transform(), origin);
             desired.translation.z = transform.translation.z;
             desired.scale = transform.scale;
             transform.set_if_neq(desired);
             entry.last_published = BodyPose::from(&desired);
         }
+        positions.0.insert(
+            entity,
+            BodyPosition {
+                absolute: body.position(),
+                projected: entry.last_published.xy,
+            },
+        );
         if let Some(mut value) = linear
             && !value
                 .last_changed()

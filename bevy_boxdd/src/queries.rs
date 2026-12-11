@@ -3,7 +3,7 @@
 use bevy_ecs::prelude::Entity;
 use bevy_math::{Vec2, bounding::Aabb2d};
 use bevy_transform::components::Transform;
-use boxdd::{Aabb, Capsule, DebugDrawCmd, ExplosionDef, ShapeId, ShapeProxy};
+use boxdd::{Aabb, Capsule, DebugDrawCmd, ExplosionDef, Position, ShapeId, ShapeProxy};
 
 use crate::{
     BoxddPhysicsWorld, BoxddWorldRead,
@@ -16,9 +16,18 @@ pub use boxdd::{DebugDrawOptions, HexColor, QueryFilter};
 pub struct BoxddCastHit {
     pub shape_id: ShapeId,
     pub entity: Option<Entity>,
+    /// Witness projected into `origin` at query time.
     pub point: Vec2,
+    pub world_point: Position,
+    pub origin: Position,
     pub normal: Vec2,
     pub fraction: f32,
+}
+
+impl BoxddCastHit {
+    pub fn local_point(&self, origin: Position) -> Vec2 {
+        project(self.world_point, origin)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,6 +36,8 @@ pub struct BoxddMoverHit {
     pub entity: Option<Entity>,
     /// Witness in Bevy-local coordinates.
     pub point: Vec2,
+    /// Absolute origin of the Bevy frame at query time.
+    pub origin: Position,
     pub normal: Vec2,
     /// Plane offset relative to the mover's query origin.
     pub offset: f32,
@@ -50,13 +61,12 @@ pub struct BoxddExplosion {
 
 impl Default for BoxddExplosion {
     fn default() -> Self {
-        let def = ExplosionDef::default();
         Self {
             position: Vec2::ZERO,
-            radius: def.radius,
-            falloff: def.falloff,
-            impulse_per_length: def.impulse_per_length,
-            mask_bits: def.mask_bits,
+            radius: 0.0,
+            falloff: 0.0,
+            impulse_per_length: 0.0,
+            mask_bits: u64::MAX,
         }
     }
 }
@@ -195,7 +205,7 @@ impl BoxddPhysicsWorld {
             impulse_per_length: explosion.impulse_per_length,
             mask_bits: explosion.mask_bits,
         };
-        self.parts_mut().0.explode(&def);
+        self.parts_mut().0.explode(def);
     }
 
     /// Collect diagnostic geometry. Optional culling bounds in `options` are Box2D broad-phase
@@ -298,6 +308,7 @@ impl BoxddWorldRead<'_> {
                         shape_id,
                         entity: self.shape_entity(shape_id),
                         point: origin + bevy(result.point),
+                        origin: self.physics.origin,
                         normal: bevy(result.plane.normal),
                         offset: result.plane.offset,
                     });
@@ -329,6 +340,8 @@ impl BoxddWorldRead<'_> {
             shape_id,
             entity: self.shape_entity(shape_id),
             point: self.to_local(point),
+            world_point: point,
+            origin: self.physics.origin,
             normal: bevy(normal),
             fraction,
         }

@@ -135,26 +135,33 @@ type RootVolume = (Without<ChildOf>, Without<Disabled>);
 
 pub(crate) fn apply_volumes(
     mut physics: ResMut<BoxddPhysicsWorld>,
+    positions: Res<crate::bodies::BodyPositions>,
     centers: Res<VolumeCenters>,
     water: Query<VolumeInputs<BuoyancyVolume>, RootVolume>,
     wind: Query<VolumeInputs<WindZone>, RootVolume>,
     mut hits: Local<Vec<ShapeId>>,
 ) {
     let origin = physics.origin;
-    let center = |entity, local, attached| {
+    let (world, links) = physics.parts_mut();
+    let center = |world: &World, entity, local, attached| {
         if attached {
-            origin + native(local)
+            links
+                .bodies
+                .get(&entity)
+                .and_then(|entry| world.body(entry.id))
+                .map(|body| body.position())
+                .or_else(|| positions.0.get(&entity).map(|saved| saved.absolute))
         } else {
-            centers.absolute(entity, local, origin)
+            Some(centers.absolute(entity, local, origin))
         }
     };
-    let world = physics.parts_mut().0;
     for (entity, volume, transform, attached) in &water {
-        if !valid_region(volume.half_extents) {
-            log::warn!("BuoyancyVolume on {entity}: expected positive finite half_extents");
+        let Some(region) = region(volume.half_extents, entity, "BuoyancyVolume") else {
             continue;
-        }
-        let center = center(entity, transform.translation.truncate(), attached);
+        };
+        let Some(center) = center(world, entity, transform.translation.truncate(), attached) else {
+            continue;
+        };
         let position = center + boxdd::Vec2::new(0.0, volume.half_extents.y);
         let surface = WaterSurface {
             density: volume.density,
@@ -164,43 +171,44 @@ pub(crate) fn apply_volumes(
             wake: volume.wake,
             ..WaterSurface::default()
         };
-        if !position.is_finite() || !surface.valid_coefficients() {
+        if !position.is_finite()
+            || !center.to_vec2_lossy().is_finite()
+            || !surface.valid_coefficients()
+        {
             log::warn!("BuoyancyVolume on {entity}: invalid position, velocity, density, or drag");
             continue;
         }
-        world.overlap_shape_into(
-            center,
-            &region(volume.half_extents),
-            volume.filter,
-            &mut hits,
-        );
+        world.overlap_shape_into(center, &region, volume.filter, &mut hits);
         for &id in hits.iter() {
             apply_water(world, id, &surface, position, boxdd::Vec2::Y);
         }
     }
     for (entity, zone, transform, attached) in &wind {
-        if !valid_region(zone.half_extents) {
-            log::warn!("WindZone on {entity}: expected positive finite half_extents");
+        let Some(region) = region(zone.half_extents, entity, "WindZone") else {
             continue;
-        }
-        let center = center(entity, transform.translation.truncate(), attached);
-        if !center.is_finite() || !valid_wind(zone.velocity, zone.drag, zone.lift) {
+        };
+        let Some(center) = center(world, entity, transform.translation.truncate(), attached) else {
+            continue;
+        };
+        if !center.to_vec2_lossy().is_finite() || !valid_wind(zone.velocity, zone.drag, zone.lift) {
             log::warn!("WindZone on {entity}: invalid position, velocity, drag, or lift");
             continue;
         }
-        world.overlap_shape_into(center, &region(zone.half_extents), zone.filter, &mut hits);
+        world.overlap_shape_into(center, &region, zone.filter, &mut hits);
         for &id in hits.iter() {
             apply_wind(world, id, zone.velocity, zone.drag, zone.lift, zone.wake);
         }
     }
 }
 
-fn valid_region(half_extents: Vec2) -> bool {
-    half_extents.is_finite() && half_extents.min_element() > 0.0
-}
-
-fn region(half_extents: Vec2) -> ShapeProxy {
-    ShapeProxy::from_polygon(&Polygon::box_(half_extents.x, half_extents.y))
+fn region(half_extents: Vec2, entity: Entity, kind: &str) -> Option<ShapeProxy> {
+    match Polygon::try_box(half_extents.x, half_extents.y) {
+        Ok(polygon) => Some(ShapeProxy::from_polygon(&polygon)),
+        Err(error) => {
+            log::warn!("{kind} on {entity}: {error}");
+            None
+        }
+    }
 }
 
 fn valid_wind(velocity: Vec2, drag: f32, lift: f32) -> bool {

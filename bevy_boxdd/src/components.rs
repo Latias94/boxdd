@@ -42,14 +42,13 @@ pub struct BodySettings {
 
 impl Default for BodySettings {
     fn default() -> Self {
-        let def = boxdd::BodyDef::default();
         Self {
-            gravity_scale: def.gravity_scale,
-            linear_damping: def.linear_damping,
-            angular_damping: def.angular_damping,
-            sleep_enabled: def.enable_sleep,
-            bullet: def.is_bullet,
-            fixed_rotation: def.fixed_rotation,
+            gravity_scale: 1.0,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            sleep_enabled: true,
+            bullet: false,
+            fixed_rotation: false,
         }
     }
 }
@@ -149,6 +148,8 @@ pub struct PhysicsMaterial {
     pub surface: SurfaceMaterial,
     pub filter: Filter,
     pub is_sensor: bool,
+    /// Enables the native world's custom contact filter for this shape.
+    pub enable_custom_filtering: bool,
     pub enable_sensor_events: bool,
     /// Generates contact begin and end events for newly created contacts. Toggling this flag
     /// leaves contacts that already exist with their current event setting.
@@ -159,16 +160,23 @@ pub struct PhysicsMaterial {
 
 impl Default for PhysicsMaterial {
     fn default() -> Self {
-        let def = ShapeDef::default();
         Self {
-            density: def.density,
-            surface: def.material,
-            filter: def.filter,
-            is_sensor: def.is_sensor,
-            enable_sensor_events: def.enable_sensor_events,
-            enable_contact_events: def.enable_contact_events,
-            enable_hit_events: def.enable_hit_events,
-            enable_pre_solve_events: def.enable_pre_solve_events,
+            density: 1.0,
+            surface: SurfaceMaterial {
+                friction: 0.6,
+                restitution: 0.0,
+                rolling_resistance: 0.0,
+                tangent_speed: 0.0,
+                user_material_id: 0,
+                custom_color: 0,
+            },
+            filter: Filter::new(1, u64::MAX, 0),
+            is_sensor: false,
+            enable_custom_filtering: false,
+            enable_sensor_events: false,
+            enable_contact_events: false,
+            enable_hit_events: false,
+            enable_pre_solve_events: false,
         }
     }
 }
@@ -180,6 +188,7 @@ impl From<PhysicsMaterial> for ShapeDef {
             .density(material.density)
             .filter(material.filter)
             .is_sensor(material.is_sensor)
+            .enable_custom_filtering(material.enable_custom_filtering)
             .enable_sensor_events(material.enable_sensor_events)
             .enable_contact_events(material.enable_contact_events)
             .enable_hit_events(material.enable_hit_events)
@@ -214,7 +223,7 @@ impl ChainCollider {
         }
     }
 
-    /// A closed loop with at least three points in counterclockwise order.
+    /// A closed loop with at least three points. The front face is to the right of each edge.
     pub fn closed(points: impl IntoIterator<Item = Vec2>) -> Self {
         Self {
             is_loop: true,
@@ -269,7 +278,7 @@ impl LinearImpulse {
     }
 
     /// Applies an impulse only while the body is awake.
-    pub const fn new_sleeping(impulse: Vec2) -> Self {
+    pub const fn without_waking(impulse: Vec2) -> Self {
         Self {
             impulse,
             wake: false,
@@ -299,7 +308,7 @@ impl AngularImpulse {
     }
 
     /// Applies an impulse only while the body is awake.
-    pub const fn new_sleeping(impulse: f32) -> Self {
+    pub const fn without_waking(impulse: f32) -> Self {
         Self {
             impulse,
             wake: false,

@@ -419,3 +419,83 @@ fn cloning_a_joint_remaps_both_body_entities() {
     assert_eq!(world.body_entity(joint.body_a()), Some(a_clone));
     assert_eq!(world.body_entity(joint.body_b()), Some(b_clone));
 }
+
+#[test]
+fn invalid_endpoint_edits_preserve_last_valid_joint() {
+    let mut app = scene();
+    let a = app.world_mut().spawn(RigidBody::Static).id();
+    let b = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let missing = app.world_mut().spawn_empty().id();
+    let joint = app.world_mut().spawn(DistanceJoint::new(a, b)).id();
+    step(&mut app);
+    let id = physics(&app)
+        .entity_joint(joint, JointType::Distance)
+        .unwrap();
+    {
+        let mut config = app.world_mut().get_mut::<DistanceJoint>(joint).unwrap();
+        config.config.body_b = missing;
+        config.rest_length = f32::NAN;
+    }
+    step(&mut app);
+    assert_eq!(
+        physics(&app).entity_joint(joint, JointType::Distance),
+        Some(id)
+    );
+    {
+        let mut config = app.world_mut().get_mut::<DistanceJoint>(joint).unwrap();
+        config.config.body_b = a;
+        config.rest_length = 1.0;
+    }
+    step(&mut app);
+    assert_eq!(
+        physics(&app).entity_joint(joint, JointType::Distance),
+        Some(id)
+    );
+}
+
+#[test]
+fn removing_filter_joint_restores_resting_contacts() {
+    let mut app = scene();
+    let a = app
+        .world_mut()
+        .spawn((RigidBody::Static, Collider::circle(1.0)))
+        .id();
+    let b = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::circle(1.0),
+            Transform::from_xyz(1.5, 0.0, 0.0),
+        ))
+        .id();
+    let joint = app.world_mut().spawn(FilterJoint::new(a, b)).id();
+    for _ in 0..100 {
+        step(&mut app);
+    }
+    let id = physics(&app).entity_body(b).unwrap();
+    {
+        let world = physics(&app).world();
+        let body = world.body(id).unwrap();
+        assert!(!body.is_awake());
+        assert!(body.contact_data().is_empty());
+    }
+    app.world_mut().despawn(joint);
+    step(&mut app);
+    let world = physics(&app).world();
+    assert!(!world.body(id).unwrap().contact_data().is_empty());
+}
+
+#[test]
+fn local_anchor_edits_preserve_joint_frame_angles() {
+    let mut ecs = bevy_ecs::world::World::new();
+    let a = ecs.spawn_empty().id();
+    let b = ecs.spawn_empty().id();
+    let joint = RevoluteJoint::new(a, b)
+        .with_local_frames(
+            JointFrame::new(Vec2::ZERO, 0.25),
+            JointFrame::new(Vec2::ZERO, 0.5),
+        )
+        .with_local_anchors(Vec2::X, Vec2::Y);
+    assert_eq!(joint.config.frame_a, JointFrame::new(Vec2::X, 0.25));
+    assert_eq!(joint.config.frame_b, JointFrame::new(Vec2::Y, 0.5));
+}

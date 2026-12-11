@@ -22,7 +22,7 @@
   <main class="frame">
     <section class="hero" aria-labelledby="headline">
       <div>
-        <p class="kicker">Box2D 3.3-dev</p>
+        <p class="kicker">Box2D 3.3-dev · boxdd 0.7-dev</p>
         <h1 id="headline">Box2D for Rust</h1>
         <p class="intro">
           Run 2D physics with a safe Rust API on native targets or in a single WebAssembly module.
@@ -42,10 +42,10 @@
 };
 
 <span class="keyword">let mut</span> world = World::default();
-<span class="keyword">let</span> body = world.create_body(
+<span class="keyword">let</span> body = world.try_create_body(
     BodyDef::dynamic()
         .position([0.0_f32, 2.0]),
-);
+)?;
 world.create_circle_shape(
     body,
     ShapeDef::default(),

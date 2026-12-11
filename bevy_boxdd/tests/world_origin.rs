@@ -56,6 +56,9 @@ fn optional_origin_rebases_queries_and_transforms_without_moving_box2d() {
             .unwrap();
         assert_eq!(hit.entity, Some(body));
         assert_eq!(hit.point, Vec2::new(1.5, 1.5));
+        assert_eq!(hit.origin, start);
+        assert_eq!(hit.world_point, start + NativeVec2::new(1.5, 1.5));
+        assert_eq!(hit.local_point(start + NativeVec2::X), Vec2::new(0.5, 1.5));
     }
 
     // A teleport authored before the rebase still uses the frame active when it was written.
@@ -289,5 +292,220 @@ fn unattached_volume_centers_keep_their_precision_across_a_large_round_trip() {
     assert_eq!(
         local(&app, water),
         Vec3::new(1.25, water_origin.y, water_origin.z)
+    );
+}
+
+#[test]
+fn disabled_body_keeps_absolute_position_across_rebase() {
+    use bevy_ecs::entity_disabling::Disabled;
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    app.insert_resource(BoxddWorldOrigin::default());
+    let entity = app
+        .world_mut()
+        .spawn((RigidBody::Static, Transform::from_xyz(4.0, 0.0, 0.0)))
+        .id();
+    app.world_mut().run_schedule(FixedUpdate);
+    app.world_mut().entity_mut(entity).insert(Disabled);
+    app.world_mut()
+        .resource_mut::<BoxddWorldOrigin>()
+        .rebase(Position::new(100.0, 0.0));
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation.x,
+        -96.0
+    );
+    app.world_mut().entity_mut(entity).remove::<Disabled>();
+    app.world_mut().run_schedule(FixedUpdate);
+    let world = app.world().resource::<BoxddPhysicsWorld>().world();
+    assert_eq!(
+        world
+            .body(world.entity_body(entity).unwrap())
+            .unwrap()
+            .position(),
+        Position::new(4.0, 0.0)
+    );
+}
+
+#[test]
+fn late_xy_edit_survives_rebase() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    app.insert_resource(BoxddWorldOrigin::default());
+    let entity = app.world_mut().spawn(RigidBody::Static).id();
+    app.add_systems(
+        FixedUpdate,
+        (move |mut bodies: Query<&mut Transform>, mut edited: Local<bool>| {
+            if !*edited {
+                bodies.get_mut(entity).unwrap().translation.x = 4.0;
+                *edited = true;
+            }
+        })
+        .after(BoxddPhysicsSet::Prepare)
+        .before(BoxddPhysicsSet::Rebase),
+    );
+    app.world_mut()
+        .resource_mut::<BoxddWorldOrigin>()
+        .rebase(Position::new(100.0, 0.0));
+    for _ in 0..2 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert_eq!(
+        app.world().get::<Transform>(entity).unwrap().translation.x,
+        -96.0
+    );
+    let world = app.world().resource::<BoxddPhysicsWorld>().world();
+    assert_eq!(
+        world
+            .body(world.entity_body(entity).unwrap())
+            .unwrap()
+            .position(),
+        Position::new(4.0, 0.0)
+    );
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn overflow_rebase_is_rejected_and_replacement_preserves_fractional_position() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    app.insert_resource(BoxddWorldOrigin::new(Position::new(33_554_432.0, 0.0)));
+    let entity = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Transform::from_xyz(0.25, 0.0, 0.0),
+            BuoyancyVolume::default(),
+            WindZone::default(),
+        ))
+        .id();
+    app.world_mut().run_schedule(FixedUpdate);
+    app.world_mut()
+        .resource_mut::<BoxddWorldOrigin>()
+        .rebase(Position::ZERO);
+    app.world_mut().run_schedule(FixedUpdate);
+    app.insert_resource(BoxddPhysicsWorld::default());
+    app.world_mut().run_schedule(FixedUpdate);
+    app.world_mut()
+        .resource_mut::<BoxddWorldOrigin>()
+        .rebase(Position::new(f64::MAX, 0.0));
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(
+        app.world().resource::<BoxddWorldOrigin>().active(),
+        Position::ZERO
+    );
+    assert!(
+        app.world()
+            .get::<Transform>(entity)
+            .unwrap()
+            .translation
+            .is_finite()
+    );
+    let world = app.world().resource::<BoxddPhysicsWorld>().world();
+    assert_eq!(
+        world
+            .body(world.entity_body(entity).unwrap())
+            .unwrap()
+            .position(),
+        Position::new(33_554_432.25, 0.0)
+    );
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn attached_water_and_wind_use_fractional_native_centers_after_rebuild() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default().with_gravity(Vec2::NEG_Y * 10.0));
+    let far = Position::new(33_554_432.0, 33_554_432.0);
+    app.insert_resource(BoxddWorldOrigin::new(far));
+    let volume = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Transform::from_xyz(0.25, 0.25, 0.0),
+            BuoyancyVolume {
+                half_extents: Vec2::splat(0.1),
+                density: 10.0,
+                ..Default::default()
+            },
+            WindZone {
+                half_extents: Vec2::splat(0.1),
+                velocity: Vec2::X * 2.0,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let actor = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::circle(0.05),
+            Transform::from_xyz(0.25, 0.25, 0.0),
+            LinearVelocity::default(),
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<BoxddWorldOrigin>()
+        .rebase(Position::ZERO);
+    app.world_mut().run_schedule(FixedUpdate);
+    app.insert_resource(BoxddPhysicsWorld::new(
+        bevy_boxdd::boxdd::WorldDef::default().gravity([0.0, -10.0]),
+    ));
+    for _ in 0..3 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    let world = app.world().resource::<BoxddPhysicsWorld>().world();
+    assert_eq!(
+        world
+            .body(world.entity_body(volume).unwrap())
+            .unwrap()
+            .position(),
+        far + NativeVec2::splat(0.25)
+    );
+    let speed = app.world().get::<LinearVelocity>(actor).unwrap().0;
+    assert!(speed.x > 0.0 && speed.y > 0.0, "{speed:?}");
+}
+
+#[test]
+fn custom_disabled_bodies_and_volumes_are_reprojected() {
+    #[derive(Component)]
+    struct Paused;
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    app.world_mut().register_disabling_component::<Paused>();
+    app.insert_resource(BoxddWorldOrigin::default());
+    let body = app
+        .world_mut()
+        .spawn((RigidBody::Static, Transform::from_xyz(4.0, 0.0, 0.0)))
+        .id();
+    let wind = app
+        .world_mut()
+        .spawn((WindZone::default(), Transform::from_xyz(8.0, 0.0, 0.0)))
+        .id();
+    app.world_mut().run_schedule(FixedUpdate);
+    app.world_mut().entity_mut(body).insert(Paused);
+    app.world_mut().entity_mut(wind).insert(Paused);
+    app.world_mut()
+        .resource_mut::<BoxddWorldOrigin>()
+        .rebase(Position::new(100.0, 0.0));
+    app.world_mut().run_schedule(FixedUpdate);
+    assert_eq!(
+        app.world().get::<Transform>(body).unwrap().translation.x,
+        -96.0
+    );
+    assert_eq!(
+        app.world().get::<Transform>(wind).unwrap().translation.x,
+        -92.0
+    );
+    app.world_mut().entity_mut(body).remove::<Paused>();
+    app.world_mut().entity_mut(wind).remove::<Paused>();
+    app.world_mut().run_schedule(FixedUpdate);
+    let world = app.world().resource::<BoxddPhysicsWorld>().world();
+    assert_eq!(
+        world
+            .body(world.entity_body(body).unwrap())
+            .unwrap()
+            .position(),
+        Position::new(4.0, 0.0)
     );
 }

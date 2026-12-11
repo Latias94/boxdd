@@ -410,3 +410,50 @@ fn invalid_effect_inputs_are_ignored_and_corrected_inputs_apply_forces() {
     assert!(velocity(&app, actor).y > velocity(&app, control).y);
     assert!(velocity(&app, actor).x > 0.0);
 }
+
+#[test]
+fn chain_conveyor_material_edit_wakes_resting_body() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    let ground = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            ChainCollider::open([Vec2::new(10.0, 0.0), Vec2::new(-10.0, 0.0)]),
+        ))
+        .id();
+    let actor = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Transform::from_xyz(0.0, 1.0, 0.0),
+            Collider::square(1.0),
+            LinearVelocity::default(),
+        ))
+        .id();
+    for _ in 0..180 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    let id = app
+        .world()
+        .resource::<BoxddPhysicsWorld>()
+        .entity_body(actor)
+        .unwrap();
+    assert!(
+        !app.world()
+            .resource::<BoxddPhysicsWorld>()
+            .world()
+            .body(id)
+            .unwrap()
+            .is_awake()
+    );
+    app.world_mut()
+        .get_mut::<ChainCollider>(ground)
+        .unwrap()
+        .materials[0]
+        .tangent_speed = 2.0;
+    for _ in 0..10 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    assert!(app.world().get::<LinearVelocity>(actor).unwrap().0.x.abs() > 0.1);
+}

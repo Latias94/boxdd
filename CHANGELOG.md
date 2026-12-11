@@ -19,10 +19,21 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 - Remove Emscripten and signed prebuilt provider workflows. Replace them with vendored builds, the four-command `xtask`, and a static documentation page.
 - `bevy_boxdd` replaces the non-send context with `BoxddPhysicsWorld`, handle components with resource lookups, and joint descriptors with typed components. Collider rectangles take full dimensions, and the fixed schedule uses `Prepare`, `Rebase`, `Step`, and `Writeback`. [Bevy migration guide](bevy_boxdd/MIGRATION.md)
 - `ChainCollider::from_polygons` returns `Result` and `JointConfig::at_world_anchor` takes a `BoxddWorldRead` guard. Default impulses wake the body. Physics gizmos use `BoxddGizmoConfigGroup`.
+- Joint definitions and `JointBase` require explicit endpoints via `new` or world-anchor constructors. `BodyDef` and `WorldDef` use `enable_sleeping`, `WorldDef` uses `max_linear_speed` and `ContactTuning`, and the shape material ID accessors use `user_material_id` / `set_user_material_id`. `ChainMut::set_all_surface_materials` returns `Result<()>`. `World::explode` takes a borrowed or owned definition. `TreeProxyId` wraps `NonZeroU64`, `DebugDrawRecorder` is a concrete type, and `StepTask::is_deferred` is removed.
+- Bevy impulses use `without_waking`, `JointConfig::at_world_anchor` returns `Result`, and `at_world_anchors` supports separate anchors. `PhysicsMaterial` adds `enable_custom_filtering`. Cast hits expose absolute `world_point` and the query `origin`; mover hits expose `origin`.
+
+### Added
+
+- Fallible `World::try_create_body` and `Polygon::try_*` constructors, `DynamicTree::overlap_aabb_unfiltered` and `overlap_aabb_unfiltered_into`, `HexColor::graph_color`, and `Filter::should_collide`.
+- Capturing closure friction and restitution mixers. `BoxddPhysicsPlugin::with_world_def` accepts full native configuration and preserves pre-inserted resources unless overridden.
+- Bevy gizmos stream native drawing primitives directly, avoiding intermediary allocations. Component defaults are pure Rust data, allowing length-scale configuration before native initialization.
 
 ### Fixed
 
-- `bevy_boxdd` detects nested reads on the same thread, rebuilds the scene when its physics resource is replaced, and removes native bindings for disabled entities. It rejects invalid tuning before native updates and retains absolute positions in spatial messages and unattached effect volumes across rebases.
+- Spatial callbacks allow shared world lookups during queries. Chain material changes wake touching bodies and invalidate recycled contacts. Destroying a collision-suppressing joint restores contacts between resting bodies.
+- Bevy reconciles stale bindings at Prepare, including changes made during `resource_scope` and custom disabling components. Missing joint endpoints are indexed for retry when their bodies are created. Invalid joint edits preserve valid constraints; new constraints and gravity or pose edits wake affected bodies.
+- Absolute body positions survive disabling and native-world replacement; rebases validate all projections before committing. Attached effect volumes use native positions. Fixed steps consume Bevy's latched delta, and invalid authored poses or geometry are rejected without panics.
+- `bevy_boxdd` detects nested reads on the same thread, rebuilds the scene when its physics resource is replaced, and retains absolute coordinates in spatial messages and unattached effect volumes across rebases.
 
 ## [0.6.0] - 2026-08-09
 

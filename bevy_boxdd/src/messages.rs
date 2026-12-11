@@ -143,7 +143,12 @@ pub(crate) fn step(
 ) {
     let origin = physics.origin;
     let (world, links) = physics.parts_mut();
-    world.step(fixed.timestep().as_secs_f32(), settings.sub_steps);
+    let dt = if fixed.delta_secs() > 0.0 {
+        fixed.delta_secs()
+    } else {
+        fixed.timestep().as_secs_f32()
+    };
+    world.step(dt, settings.sub_steps);
     let live_shape = |id| links.shape_entities.get(&id).copied();
     let ended_shape = |id| live_shape(id).or_else(|| links.retired_shapes.get(&id).copied());
     if interests.body_moves {

@@ -5,14 +5,44 @@ use std::sync::{
 
 use boxdd::{
     Aabb, BodyDef, CastControl, ChainDef, ChainStatus, Circle, DebugDrawCmd, DebugDrawOptions,
-    DebugDrawRecorder, DynamicTree, Polygon, Position, QueryFilter, ShapeDef, Vec2, WeldJointDef,
-    World, compute_chains,
+    DebugDrawRecorder, DynamicTree, ExplosionDef, HexColor, JointBase, Polygon, Position,
+    QueryFilter, ShapeDef, Vec2, WeldJointDef, World, compute_chains,
 };
 
 const TIME_STEP: f32 = 1.0 / 60.0;
 
+#[cfg(target_arch = "wasm32")]
+fn check_negative_zero_formatting() {
+    use std::ffi::{CStr, c_char, c_int};
+
+    unsafe extern "C" {
+        fn boxdd_wasm_snprintf(
+            buffer: *mut c_char,
+            size: usize,
+            format: *const c_char,
+            ...
+        ) -> c_int;
+    }
+
+    let mut buffer = [0 as c_char; 32];
+    // The wasm C shim implements snprintf for Box2D debug labels.
+    unsafe {
+        let written = boxdd_wasm_snprintf(
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            c"%g %.1f".as_ptr(),
+            -0.0_f64,
+            -0.0_f64,
+        );
+        assert_eq!(written, 7);
+        assert_eq!(CStr::from_ptr(buffer.as_ptr()), c"-0 -0.0");
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
+    #[cfg(target_arch = "wasm32")]
+    check_negative_zero_formatting();
     let expected_double = expected_double != 0;
     assert_eq!(boxdd::is_double_precision(), expected_double);
     assert_eq!(cfg!(feature = "double-precision"), expected_double);
@@ -47,6 +77,12 @@ pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
         .expect("dynamic circle shape");
 
     let pre_solve_called = Arc::new(AtomicBool::new(false));
+    let friction_called = Arc::new(AtomicBool::new(false));
+    let mixed = Arc::clone(&friction_called);
+    world.set_friction_callback(move |a, _, b, _| {
+        mixed.store(true, Ordering::Relaxed);
+        (a * b).sqrt()
+    });
     let called = Arc::clone(&pre_solve_called);
     world.set_pre_solve_callback(move |first, second, manifold| {
         if ((first == circle && second == floor_shape)
@@ -72,6 +108,7 @@ pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
         });
     }
     assert!(ran_tasks, "step_with dispatched no tasks");
+    assert!(friction_called.load(Ordering::Relaxed));
     assert!(
         pre_solve_called.load(Ordering::Relaxed),
         "pre-solve callback did not see contact"
@@ -88,6 +125,7 @@ pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
         [4.0, 0.0],
         QueryFilter::default(),
         |hit| {
+            assert!(world.shape(hit.shape_id).is_some());
             ray_called |= hit.shape_id == circle && (0.0..1.0).contains(&hit.fraction);
             CastControl::Continue
         },
@@ -122,6 +160,7 @@ pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
 
     let anchor = Position::new(-8.0, 2.0);
     let joint_body = world.create_body(BodyDef::dynamic().position(anchor).gravity_scale(0.0));
+    let _base = JointBase::new(floor, joint_body);
     world
         .create_circle_shape(joint_body, ShapeDef::default(), Circle::unit(0.25))
         .expect("joint body shape");
@@ -169,5 +208,13 @@ pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
         false
     });
     assert!(tree_called, "dynamic tree callback did not find its proxy");
+    assert!(HexColor::graph_color(23).is_some());
+    assert!(HexColor::graph_color(24).is_none());
+    world.explode(ExplosionDef {
+        position,
+        radius: 1.0,
+        impulse_per_length: 1.0,
+        ..Default::default()
+    });
     0
 }
