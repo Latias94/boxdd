@@ -269,6 +269,7 @@ impl Position {
     /// Return the local `f32` vector `self - origin` (lossy narrowing only under `double-precision`).
     #[inline]
     #[must_use]
+    #[allow(clippy::unnecessary_cast)]
     pub fn relative_to(self, origin: impl Into<Self>) -> Vec2 {
         let origin = origin.into();
         Vec2::new((self.x - origin.x) as f32, (self.y - origin.y) as f32)
@@ -295,6 +296,7 @@ impl Position {
     /// Convert to a local `f32` [`Vec2`] (exact in single precision; narrowing in double precision).
     #[inline]
     #[must_use]
+    #[allow(clippy::unnecessary_cast)]
     pub const fn to_vec2_lossy(self) -> Vec2 {
         Vec2::new(self.x as f32, self.y as f32)
     }
@@ -308,6 +310,7 @@ impl Position {
 
 impl From<Vec2> for Position {
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn from(v: Vec2) -> Self {
         Self {
             x: v.x as WorldScalar,
@@ -318,6 +321,7 @@ impl From<Vec2> for Position {
 
 impl From<[f32; 2]> for Position {
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn from([x, y]: [f32; 2]) -> Self {
         Self {
             x: x as WorldScalar,
@@ -328,6 +332,7 @@ impl From<[f32; 2]> for Position {
 
 impl From<(f32, f32)> for Position {
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn from((x, y): (f32, f32)) -> Self {
         Self {
             x: x as WorldScalar,
@@ -377,6 +382,7 @@ impl From<Position> for ffi::b2Pos {
 impl Add<Vec2> for Position {
     type Output = Self;
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn add(self, rhs: Vec2) -> Self {
         Self::new(self.x + rhs.x as WorldScalar, self.y + rhs.y as WorldScalar)
     }
@@ -384,6 +390,7 @@ impl Add<Vec2> for Position {
 
 impl AddAssign<Vec2> for Position {
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn add_assign(&mut self, rhs: Vec2) {
         self.x += rhs.x as WorldScalar;
         self.y += rhs.y as WorldScalar;
@@ -393,6 +400,7 @@ impl AddAssign<Vec2> for Position {
 impl Sub<Vec2> for Position {
     type Output = Self;
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn sub(self, rhs: Vec2) -> Self {
         Self::new(self.x - rhs.x as WorldScalar, self.y - rhs.y as WorldScalar)
     }
@@ -400,6 +408,7 @@ impl Sub<Vec2> for Position {
 
 impl SubAssign<Vec2> for Position {
     #[inline]
+    #[allow(clippy::unnecessary_cast)]
     fn sub_assign(&mut self, rhs: Vec2) {
         self.x -= rhs.x as WorldScalar;
         self.y -= rhs.y as WorldScalar;
@@ -1016,6 +1025,7 @@ mod glam_interop {
 
     impl From<glam::Vec2> for Position {
         #[inline]
+        #[allow(clippy::unnecessary_cast)]
         fn from(v: glam::Vec2) -> Self {
             Self::new(v.x as WorldScalar, v.y as WorldScalar)
         }
@@ -1066,6 +1076,7 @@ mod nalgebra_interop {
 
     impl From<nalgebra::Point2<f32>> for Position {
         #[inline]
+        #[allow(clippy::unnecessary_cast)]
         fn from(p: nalgebra::Point2<f32>) -> Self {
             Self::new(p.x as WorldScalar, p.y as WorldScalar)
         }
@@ -1107,6 +1118,7 @@ mod mint_interop {
 
     impl From<mint::Point2<f32>> for Position {
         #[inline]
+        #[allow(clippy::unnecessary_cast)]
         fn from(p: mint::Point2<f32>) -> Self {
             Self::new(p.x as WorldScalar, p.y as WorldScalar)
         }

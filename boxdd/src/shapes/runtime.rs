@@ -304,6 +304,7 @@ impl ShapeMut<'_> {
 
     /// Apply buoyancy and drag to the submerged part of this shape. `water_normal` is a unit vector
     /// pointing out of the water and `water_position` is any point on its surface.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_buoyancy(
         &mut self,
         water_normal: impl Into<Vec2>,

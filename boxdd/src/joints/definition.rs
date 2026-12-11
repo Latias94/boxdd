@@ -75,7 +75,8 @@ macro_rules! joint_definition {
                 let base = def.base.to_raw(self, operation)?;
                 $(joint_definition!(@check $ty, def.$field, operation);)*
                 $(let $value = &def;
-                if !($check) {
+                let valid_invariant: bool = $check;
+                if !valid_invariant {
                     return Err($crate::Error::invalid_argument(operation, $message));
                 })?
 

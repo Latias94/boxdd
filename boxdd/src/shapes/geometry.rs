@@ -538,11 +538,6 @@ impl Polygon {
     pub(crate) const fn as_raw(&self) -> &ffi::b2Polygon {
         &self.raw
     }
-
-    #[inline]
-    pub(crate) const fn from_raw(raw: ffi::b2Polygon) -> Self {
-        Self { raw }
-    }
 }
 
 impl From<ffi::b2Polygon> for Polygon {

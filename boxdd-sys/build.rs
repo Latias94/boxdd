@@ -404,9 +404,9 @@ fn write_wasm_gnu_archive(archive_path: &Path, objects: &[PathBuf]) -> std::io::
     out.extend_from_slice(b"!<arch>\n");
 
     if sym_count > 0 {
-        write!(
+        writeln!(
             &mut out,
-            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`",
             "/", "0", "0", "0", "0", sym_member_payload_len
         )?;
         out.extend_from_slice(&(sym_count as u32).to_be_bytes());
@@ -428,9 +428,9 @@ fn write_wasm_gnu_archive(archive_path: &Path, objects: &[PathBuf]) -> std::io::
     }
 
     for (name, bytes, _) in &members {
-        write!(
+        writeln!(
             &mut out,
-            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`",
             name,
             "0",
             "0",
