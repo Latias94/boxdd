@@ -237,7 +237,7 @@ fn reject_precision_macro_overrides(target: &str) {
             && value.to_string_lossy().contains("BOX2D_DOUBLE_PRECISION")
         {
             panic!(
-                "{key} must not override BOX2D_DOUBLE_PRECISION; enable the `double-precision` Cargo feature instead"
+                "{key} must not override BOX2D_DOUBLE_PRECISION; use the `double-precision` Cargo feature so C and Rust select one ABI"
             );
         }
     }
