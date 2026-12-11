@@ -1,9 +1,8 @@
-//! Opaque world-bound Box2D object identifiers.
+//! Lightweight, copyable, world-branded Box2D v3 object identifiers.
 //!
-//! Public identifiers are process-local storage keys branded to one Rust world registration. They
-//! are neither detachable native handles nor persistence authority; every operation must acquire a
-//! capability from the owning live world and revalidate the registration before entering native
-//! code.
+//! Each handle wraps Box2D's native generational ID together with a monotonic [`WorldToken`]
+//! so stale handles from destroyed worlds cannot accidentally match a reused native world slot.
+//! Liveness and generation checks delegate directly to Box2D's O(1) `b2*_IsValid` functions.
 
 use core::fmt;
 use core::num::NonZeroU64;
@@ -11,269 +10,86 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use boxdd_sys::ffi;
 
-use crate::error::{Error, Result};
-
 static NEXT_WORLD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct WorldToken(NonZeroU64);
+/// Unique process-local identity token for a [`crate::World`].
+#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WorldToken(NonZeroU64);
 
 impl WorldToken {
-    pub(crate) fn allocate() -> Result<Self> {
-        Self::allocate_from(&NEXT_WORLD_TOKEN)
+    pub(crate) fn next() -> Self {
+        let id = NEXT_WORLD_TOKEN.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0 && id != u64::MAX, "world token counter overflow");
+        Self(NonZeroU64::new(id).expect("non-zero world token"))
     }
 
-    fn allocate_from(next: &AtomicU64) -> Result<Self> {
-        let value = next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| Error::WorldIdentityExhausted)?;
-        let value = NonZeroU64::new(value).ok_or(Error::WorldIdentityExhausted)?;
-        Ok(Self(value))
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
     }
 }
 
 impl fmt::Debug for WorldToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("WorldToken(..)")
+        f.debug_tuple("WorldToken").field(&self.0.get()).finish()
     }
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct ContactEpoch(u64);
-
-impl ContactEpoch {
-    pub(crate) const INITIAL: Self = Self(0);
-
-    #[inline]
-    pub(crate) const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    pub(crate) fn checked_next(self) -> Result<Self> {
-        self.0
-            .checked_add(1)
-            .map(Self)
-            .ok_or(Error::ObjectIdentityExhausted)
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn new_for_test(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-/// Identifies one Rust-side registration of a native object identity.
-///
-/// Box2D may restore or eventually reuse the same native `(kind, index, generation)` tuple. This
-/// nonce prevents a safe identifier from silently changing which Rust registration it denotes.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct RegistrationNonce(NonZeroU64);
-
-impl RegistrationNonce {
-    #[inline]
-    pub(crate) fn new(value: u64) -> Result<Self> {
-        NonZeroU64::new(value)
-            .map(Self)
-            .ok_or(Error::ObjectIdentityExhausted)
-    }
-}
-
-impl fmt::Debug for RegistrationNonce {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RegistrationNonce(..)")
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct IdBrand {
-    token: WorldToken,
-    world0: u16,
-    world_generation: u16,
-}
-
-impl IdBrand {
-    pub(crate) fn new(world: ffi::b2WorldId, token: WorldToken) -> Result<Self> {
-        let world0 = world
-            .index1
-            .checked_sub(1)
-            .ok_or(Error::InvalidNativeOutput {
-                operation: "IdBrand::new",
-                output: "world_id.index1",
-                constraint: "a non-zero native world slot",
-            })?;
-        Ok(Self {
-            token,
-            world0,
-            world_generation: world.generation,
-        })
-    }
-
-    #[inline]
-    pub(crate) const fn token(self) -> WorldToken {
-        self.token
-    }
-
-    #[inline]
-    pub(crate) const fn world0(self) -> u16 {
-        self.world0
-    }
-
-    #[inline]
-    pub(crate) const fn body(
-        self,
-        raw: ffi::b2BodyId,
-        registration_nonce: RegistrationNonce,
-    ) -> BodyId {
-        BodyId {
-            index1: raw.index1,
-            generation: raw.generation,
-            brand: self,
-            registration_nonce,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn check_body_raw(self, raw: ffi::b2BodyId) -> Result<()> {
-        if raw.index1 <= 0 {
-            Err(Error::InvalidBodyId)
-        } else if raw.world0 != self.world0 {
-            Err(Error::WrongWorld)
-        } else {
-            Ok(())
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn shape(
-        self,
-        raw: ffi::b2ShapeId,
-        registration_nonce: RegistrationNonce,
-    ) -> ShapeId {
-        ShapeId {
-            index1: raw.index1,
-            generation: raw.generation,
-            brand: self,
-            registration_nonce,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn check_shape_raw(self, raw: ffi::b2ShapeId) -> Result<()> {
-        if raw.index1 <= 0 {
-            Err(Error::InvalidShapeId)
-        } else if raw.world0 != self.world0 {
-            Err(Error::WrongWorld)
-        } else {
-            Ok(())
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn joint(
-        self,
-        raw: ffi::b2JointId,
-        registration_nonce: RegistrationNonce,
-    ) -> JointId {
-        JointId {
-            index1: raw.index1,
-            generation: raw.generation,
-            brand: self,
-            registration_nonce,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn check_joint_raw(self, raw: ffi::b2JointId) -> Result<()> {
-        if raw.index1 <= 0 {
-            Err(Error::InvalidJointId)
-        } else if raw.world0 != self.world0 {
-            Err(Error::WrongWorld)
-        } else {
-            Ok(())
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn chain(
-        self,
-        raw: ffi::b2ChainId,
-        registration_nonce: RegistrationNonce,
-    ) -> ChainId {
-        ChainId {
-            index1: raw.index1,
-            generation: raw.generation,
-            brand: self,
-            registration_nonce,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn check_chain_raw(self, raw: ffi::b2ChainId) -> Result<()> {
-        if raw.index1 <= 0 {
-            Err(Error::InvalidChainId)
-        } else if raw.world0 != self.world0 {
-            Err(Error::WrongWorld)
-        } else {
-            Ok(())
-        }
-    }
-
-    #[inline]
-    pub(crate) const fn contact(self, raw: ffi::b2ContactId, epoch: ContactEpoch) -> ContactId {
-        ContactId::bind(raw, self, epoch)
-    }
-
-    #[inline]
-    pub(crate) fn try_contact(
-        self,
-        raw: ffi::b2ContactId,
-        epoch: ContactEpoch,
-    ) -> Result<ContactId> {
-        if raw.index1 <= 0 {
-            Err(Error::InvalidContactId)
-        } else if raw.world0 != self.world0 {
-            Err(Error::WrongWorld)
-        } else {
-            Ok(self.contact(raw, epoch))
-        }
-    }
-}
-
-macro_rules! branded_object_id {
-    ($name:ident, $native:path) => {
-        #[doc = "A live Box2D object identifier bound to one Rust world registration."]
-        #[doc = ""]
-        #[doc = "Its registration nonce keeps the identifier distinct even if Box2D later reuses"]
-        #[doc = "the same native index and generation tuple."]
+macro_rules! define_object_id {
+    ($name:ident, $raw:path, $doc:expr) => {
+        #[doc = $doc]
         #[derive(Copy, Clone, PartialEq, Eq, Hash)]
         pub struct $name {
             index1: i32,
+            world0: u16,
             generation: u16,
-            brand: IdBrand,
-            registration_nonce: RegistrationNonce,
+            world: WorldToken,
         }
 
         impl $name {
             #[inline]
-            pub(crate) const fn into_raw(self) -> $native {
-                $native {
-                    index1: self.index1,
-                    world0: self.brand.world0,
-                    generation: self.generation,
+            pub(crate) const fn from_raw(raw: $raw, world: WorldToken) -> Self {
+                Self {
+                    index1: raw.index1,
+                    world0: raw.world0,
+                    generation: raw.generation,
+                    world,
                 }
             }
 
             #[inline]
-            pub(crate) const fn brand(self) -> IdBrand {
-                self.brand
+            pub(crate) const fn into_raw(self) -> $raw {
+                $raw {
+                    index1: self.index1,
+                    world0: self.world0,
+                    generation: self.generation,
+                }
             }
 
+            /// Return the unique token of the [`crate::World`] that owns this identifier.
             #[inline]
-            pub(crate) const fn registration_nonce(self) -> RegistrationNonce {
-                self.registration_nonce
+            pub const fn world_token(self) -> WorldToken {
+                self.world
+            }
+
+            /// Return the 1-based native slot index (diagnostic / hashing helper).
+            #[inline]
+            pub const fn index1(self) -> i32 {
+                self.index1
+            }
+
+            /// Return the native slot generation counter (diagnostic helper).
+            #[inline]
+            pub const fn generation(self) -> u16 {
+                self.generation
+            }
+
+            /// Pack the native Box2D 64-bit representation (`index1 | world0 | generation`).
+            #[inline]
+            pub const fn to_raw_bits(self) -> u64 {
+                ((self.index1 as u32 as u64) << 32)
+                    | ((self.world0 as u64) << 16)
+                    | (self.generation as u64)
             }
         }
 
@@ -281,41 +97,52 @@ macro_rules! branded_object_id {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct(stringify!($name))
                     .field("index1", &self.index1)
-                    .field("world0", &self.brand.world0)
                     .field("generation", &self.generation)
-                    .field("world_generation", &self.brand.world_generation)
-                    .field("registration_nonce", &self.registration_nonce)
+                    .field("world", &self.world.get())
                     .finish()
             }
         }
     };
 }
 
-branded_object_id!(BodyId, ffi::b2BodyId);
-branded_object_id!(ShapeId, ffi::b2ShapeId);
-branded_object_id!(JointId, ffi::b2JointId);
-branded_object_id!(ChainId, ffi::b2ChainId);
+define_object_id!(
+    BodyId,
+    ffi::b2BodyId,
+    "Handle identifying a rigid body inside a [`crate::World`]."
+);
+define_object_id!(
+    ShapeId,
+    ffi::b2ShapeId,
+    "Handle identifying a collision shape attached to a body."
+);
+define_object_id!(
+    JointId,
+    ffi::b2JointId,
+    "Handle identifying a constraint joint between two bodies."
+);
+define_object_id!(
+    ChainId,
+    ffi::b2ChainId,
+    "Handle identifying a chain of connected smooth segments on a body."
+);
 
-/// A live Box2D contact identifier bound to one Rust world and simulation-step epoch.
-///
-/// A contact id is valid only until the next world step begins. Bind or inspect it before stepping
-/// the world again; stale contact ids are rejected without calling Box2D.
+/// Handle identifying a live contact manifold inside a [`crate::World`].
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct ContactId {
     index1: i32,
+    world0: u16,
     generation: u32,
-    brand: IdBrand,
-    contact_epoch: ContactEpoch,
+    world: WorldToken,
 }
 
 impl ContactId {
     #[inline]
-    const fn bind(raw: ffi::b2ContactId, brand: IdBrand, contact_epoch: ContactEpoch) -> Self {
+    pub(crate) const fn from_raw(raw: ffi::b2ContactId, world: WorldToken) -> Self {
         Self {
             index1: raw.index1,
+            world0: raw.world0,
             generation: raw.generation,
-            brand,
-            contact_epoch,
+            world,
         }
     }
 
@@ -323,20 +150,26 @@ impl ContactId {
     pub(crate) const fn into_raw(self) -> ffi::b2ContactId {
         ffi::b2ContactId {
             index1: self.index1,
-            world0: self.brand.world0,
+            world0: self.world0,
             padding: 0,
             generation: self.generation,
         }
     }
 
+    /// Return the unique token of the [`crate::World`] that owns this contact.
     #[inline]
-    pub(crate) const fn brand(self) -> IdBrand {
-        self.brand
+    pub const fn world_token(self) -> WorldToken {
+        self.world
     }
 
     #[inline]
-    pub(crate) const fn contact_epoch(self) -> ContactEpoch {
-        self.contact_epoch
+    pub const fn index1(self) -> i32 {
+        self.index1
+    }
+
+    #[inline]
+    pub const fn generation(self) -> u32 {
+        self.generation
     }
 }
 
@@ -344,10 +177,8 @@ impl fmt::Debug for ContactId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContactId")
             .field("index1", &self.index1)
-            .field("world0", &self.brand.world0)
             .field("generation", &self.generation)
-            .field("world_generation", &self.brand.world_generation)
-            .field("contact_epoch", &self.contact_epoch.get())
+            .field("world", &self.world.get())
             .finish()
     }
 }
@@ -356,292 +187,12 @@ impl fmt::Debug for ContactId {
 mod tests {
     use super::*;
 
-    fn test_nonce() -> RegistrationNonce {
-        RegistrationNonce::new(1).unwrap()
-    }
-
     #[test]
-    fn world_tokens_are_monotonic_and_nonzero() {
-        let first = WorldToken::allocate().unwrap();
-        let second = WorldToken::allocate().unwrap();
-        assert!(second.0.get() > first.0.get());
-    }
-
-    #[test]
-    fn world_token_exhaustion_is_reported_without_wrapping() {
-        let next = AtomicU64::new(u64::MAX);
-
-        assert_eq!(
-            WorldToken::allocate_from(&next),
-            Err(Error::WorldIdentityExhausted)
-        );
-        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
-    }
-
-    #[test]
-    fn contact_identity_ignores_native_padding() {
-        let token = WorldToken::allocate().unwrap();
-        let brand = IdBrand::new(
-            ffi::b2WorldId {
-                index1: 2,
-                generation: 5,
-            },
-            token,
-        )
-        .unwrap();
-        let epoch = ContactEpoch::new_for_test(7);
-        let first = brand.contact(
-            ffi::b2ContactId {
-                index1: 3,
-                world0: 1,
-                padding: -1,
-                generation: 8,
-            },
-            epoch,
-        );
-        let second = brand.contact(
-            ffi::b2ContactId {
-                index1: 3,
-                world0: 1,
-                padding: 42,
-                generation: 8,
-            },
-            epoch,
-        );
-
-        assert_eq!(first, second);
-        assert_eq!(first.into_raw().padding, 0);
-    }
-
-    #[test]
-    fn body_output_binding_rejects_null_negative_and_foreign_ids() {
-        let token = WorldToken::allocate().unwrap();
-        let brand = IdBrand::new(
-            ffi::b2WorldId {
-                index1: 4,
-                generation: 13,
-            },
-            token,
-        )
-        .unwrap();
-
-        assert_eq!(
-            brand.check_body_raw(ffi::b2BodyId {
-                index1: 0,
-                world0: 0,
-                generation: 0,
-            }),
-            Err(Error::InvalidBodyId)
-        );
-        assert_eq!(
-            brand.check_body_raw(ffi::b2BodyId {
-                index1: -1,
-                world0: brand.world0(),
-                generation: 0,
-            }),
-            Err(Error::InvalidBodyId)
-        );
-        assert_eq!(
-            brand.check_body_raw(ffi::b2BodyId {
-                index1: 1,
-                world0: brand.world0() + 1,
-                generation: 0,
-            }),
-            Err(Error::WrongWorld)
-        );
-    }
-
-    #[test]
-    fn shape_output_binding_rejects_null_negative_and_foreign_ids() {
-        let token = WorldToken::allocate().unwrap();
-        let brand = IdBrand::new(
-            ffi::b2WorldId {
-                index1: 4,
-                generation: 13,
-            },
-            token,
-        )
-        .unwrap();
-
-        assert_eq!(
-            brand.check_shape_raw(ffi::b2ShapeId {
-                index1: 0,
-                world0: 0,
-                generation: 0,
-            }),
-            Err(Error::InvalidShapeId)
-        );
-        assert_eq!(
-            brand.check_shape_raw(ffi::b2ShapeId {
-                index1: -1,
-                world0: brand.world0(),
-                generation: 0,
-            }),
-            Err(Error::InvalidShapeId)
-        );
-        assert_eq!(
-            brand.check_shape_raw(ffi::b2ShapeId {
-                index1: 1,
-                world0: brand.world0() + 1,
-                generation: 0,
-            }),
-            Err(Error::WrongWorld)
-        );
-    }
-
-    #[test]
-    fn joint_output_binding_rejects_null_negative_and_foreign_ids() {
-        let token = WorldToken::allocate().unwrap();
-        let brand = IdBrand::new(
-            ffi::b2WorldId {
-                index1: 4,
-                generation: 13,
-            },
-            token,
-        )
-        .unwrap();
-
-        assert_eq!(
-            brand.check_joint_raw(ffi::b2JointId {
-                index1: 0,
-                world0: 0,
-                generation: 0,
-            }),
-            Err(Error::InvalidJointId)
-        );
-        assert_eq!(
-            brand.check_joint_raw(ffi::b2JointId {
-                index1: -1,
-                world0: brand.world0(),
-                generation: 0,
-            }),
-            Err(Error::InvalidJointId)
-        );
-        assert_eq!(
-            brand.check_joint_raw(ffi::b2JointId {
-                index1: 1,
-                world0: brand.world0() + 1,
-                generation: 0,
-            }),
-            Err(Error::WrongWorld)
-        );
-    }
-
-    #[test]
-    fn chain_output_binding_rejects_null_negative_and_foreign_ids() {
-        let token = WorldToken::allocate().unwrap();
-        let brand = IdBrand::new(
-            ffi::b2WorldId {
-                index1: 4,
-                generation: 13,
-            },
-            token,
-        )
-        .unwrap();
-
-        assert_eq!(
-            brand.check_chain_raw(ffi::b2ChainId {
-                index1: 0,
-                world0: 0,
-                generation: 0,
-            }),
-            Err(Error::InvalidChainId)
-        );
-        assert_eq!(
-            brand.check_chain_raw(ffi::b2ChainId {
-                index1: -1,
-                world0: brand.world0(),
-                generation: 0,
-            }),
-            Err(Error::InvalidChainId)
-        );
-        assert_eq!(
-            brand.check_chain_raw(ffi::b2ChainId {
-                index1: 1,
-                world0: brand.world0() + 1,
-                generation: 0,
-            }),
-            Err(Error::WrongWorld)
-        );
-    }
-
-    #[test]
-    fn contact_output_binding_rejects_null_negative_and_foreign_ids() {
-        let token = WorldToken::allocate().unwrap();
-        let brand = IdBrand::new(
-            ffi::b2WorldId {
-                index1: 4,
-                generation: 13,
-            },
-            token,
-        )
-        .unwrap();
-        let epoch = ContactEpoch::new_for_test(7);
-
-        assert_eq!(
-            brand.try_contact(
-                ffi::b2ContactId {
-                    index1: 0,
-                    world0: 0,
-                    padding: 0,
-                    generation: 0,
-                },
-                epoch
-            ),
-            Err(Error::InvalidContactId)
-        );
-        assert_eq!(
-            brand.try_contact(
-                ffi::b2ContactId {
-                    index1: -1,
-                    world0: brand.world0(),
-                    padding: 0,
-                    generation: 0,
-                },
-                epoch
-            ),
-            Err(Error::InvalidContactId)
-        );
-        assert_eq!(
-            brand.try_contact(
-                ffi::b2ContactId {
-                    index1: 1,
-                    world0: brand.world0() + 1,
-                    padding: 0,
-                    generation: 0,
-                },
-                epoch
-            ),
-            Err(Error::WrongWorld)
-        );
-    }
-
-    #[test]
-    fn branded_id_retains_its_issuing_world_token() {
-        let world = ffi::b2WorldId {
-            index1: 4,
-            generation: 13,
-        };
-        let source = IdBrand::new(world, WorldToken::allocate().unwrap()).unwrap();
-        let target = IdBrand::new(world, WorldToken::allocate().unwrap()).unwrap();
-        let id = source.body(
-            ffi::b2BodyId {
-                index1: 7,
-                world0: 3,
-                generation: 11,
-            },
-            test_nonce(),
-        );
-
-        assert_eq!(id.brand(), source);
-        assert_ne!(id.brand(), target);
-    }
-
-    #[test]
-    fn contact_epoch_cannot_wrap() {
-        assert_eq!(
-            ContactEpoch::new_for_test(u64::MAX).checked_next(),
-            Err(Error::ObjectIdentityExhausted)
-        );
+    fn object_ids_stay_compact() {
+        assert_eq!(core::mem::size_of::<BodyId>(), 16);
+        assert_eq!(core::mem::size_of::<ShapeId>(), 16);
+        assert_eq!(core::mem::size_of::<JointId>(), 16);
+        assert_eq!(core::mem::size_of::<ChainId>(), 16);
+        assert_eq!(core::mem::size_of::<ContactId>(), 24);
     }
 }
