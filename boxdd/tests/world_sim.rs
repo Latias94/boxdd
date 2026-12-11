@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7,7 +8,7 @@ use boxdd::shapes::{ChainDef, ChainRef, ChainStatus, ShapeDef, ShapeRef, compute
 use boxdd::world::extras::ExplosionDef;
 use boxdd::{
     Capsule, ChainSegment, Circle, Error, Filter, MassData, Polygon, Position, Rot, Segment,
-    ShapeType, SurfaceMaterial, Vec2, World, WorldDef, WorldTransform,
+    ShapeType, SurfaceMaterial, Transform, Vec2, World, WorldDef, WorldTransform,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -24,7 +25,7 @@ fn bodies_share_reads_and_expose_motion_and_mass_properties() {
             .position((2.0_f32, 3.0))
             .name("123456789é")
             .is_bullet(true)
-            .enable_sleep(false)
+            .enable_sleeping(false)
             .safety_factor(0.25),
     );
     let platform = world.create_body(BodyDef::kinematic().position(Position::new(10.0, 0.0)));
@@ -87,9 +88,9 @@ fn bodies_share_reads_and_expose_motion_and_mass_properties() {
     dynamic.set_safety_factor(0.15);
     dynamic.set_bullet(false);
     dynamic.enable_contact_recycling(false);
-    dynamic.disable();
+    dynamic.set_enabled(false);
     assert!(!dynamic.is_enabled());
-    dynamic.enable();
+    dynamic.set_enabled(true);
     assert!(dynamic.is_enabled());
     assert_eq!(dynamic.name(), "payload");
     assert_eq!(dynamic.gravity_scale(), 0.0);
@@ -228,11 +229,11 @@ fn shape_geometry_mutation_and_queries_use_world_coordinates() {
     shape.set_density(2.0, true);
     shape.set_friction(0.2);
     shape.set_restitution(0.3);
-    shape.set_user_material(12);
+    shape.set_user_material_id(12);
     assert_eq!(shape.density(), 2.0);
     assert_eq!(shape.friction(), 0.2);
     assert_eq!(shape.restitution(), 0.3);
-    assert_eq!(shape.user_material(), 12);
+    assert_eq!(shape.user_material_id(), 12);
     let material = SurfaceMaterial::default()
         .user_material_id(7)
         .tangent_speed(0.5);
@@ -316,7 +317,7 @@ fn chain_native_segment_order_and_ownership() {
         access.set_surface_material(usize::MAX, material),
         Err(Error::InvalidArgument { .. })
     ));
-    access.set_all_surface_materials(material);
+    access.set_all_surface_materials(material).unwrap();
     assert!((0..3).all(|index| access.surface_material(index) == Some(material)));
 
     let drops = Arc::new(AtomicUsize::new(0));
@@ -497,8 +498,199 @@ fn wind_buoyancy_and_explosion_apply_physics() {
         .radius(3.0)
         .falloff(0.5)
         .impulse_per_length(3.0);
-    world.explode(&blast.mask_bits(0));
+    world.explode(blast.mask_bits(0));
     assert_eq!(world.body(body).unwrap().linear_velocity(), before);
-    world.explode(&blast);
+    world.explode(blast);
     assert!(world.body(body).unwrap().linear_velocity().x > before.x);
+}
+
+#[test]
+fn invalid_mass_properties_never_replace_live_shape_mass() {
+    let circle = Circle::unit(1.0);
+    let capsule = Capsule::new(-Vec2::X, Vec2::X, 1.0);
+    let polygon = Polygon::square(1.0);
+    for density in [-1.0, f32::NAN, f32::MAX] {
+        assert!(catch_unwind(|| circle.compute_mass(density)).is_err());
+        assert!(catch_unwind(|| capsule.compute_mass(density)).is_err());
+        assert!(catch_unwind(|| polygon.compute_mass(density)).is_err());
+    }
+    assert!(catch_unwind(|| Circle::new([f32::NAN, 0.0], 1.0).compute_mass(1.0)).is_err());
+    assert!(catch_unwind(|| Capsule::new(Vec2::ZERO, Vec2::X, -1.0).compute_mass(1.0)).is_err());
+
+    let mut world = World::default();
+    let body = world.create_body(BodyDef::dynamic());
+    let invalid = ShapeDef::default().density(f32::MAX);
+    assert!(world.create_circle_shape(body, invalid, circle).is_err());
+    assert!(world.create_capsule_shape(body, invalid, capsule).is_err());
+    assert!(world.create_polygon_shape(body, invalid, polygon).is_err());
+    assert_eq!(world.body(body).unwrap().shape_count(), 0);
+
+    let shape = world
+        .create_circle_shape(body, ShapeDef::default(), circle)
+        .unwrap();
+    let mut shape = world.shape_mut(shape).unwrap();
+    let mass = shape.body().mass_data();
+    let density = shape.density();
+    shape.set_density(f32::MAX, true);
+    assert_eq!(shape.density(), density);
+    assert_eq!(shape.body().mass_data(), mass);
+}
+
+#[test]
+fn broad_phase_rejects_oversized_geometry_and_transforms() {
+    let mut world = World::default();
+    let body = world.create_body(BodyDef::static_body());
+    let def = ShapeDef::default().density(0.0);
+    let circle = Circle::unit(1.0);
+    let oversized = Circle::unit(1.0e8);
+    assert!(world.create_circle_shape(body, def, oversized).is_err());
+    let shape = world.create_circle_shape(body, def, circle).unwrap();
+    assert!(
+        world
+            .shape_mut(shape)
+            .unwrap()
+            .set_circle(oversized)
+            .is_err()
+    );
+    assert_eq!(world.shape(shape).unwrap().circle(), Some(circle));
+
+    for position in [
+        Position::new(f32::MAX as boxdd::WorldScalar, 0.0),
+        Position::new(boxdd::WorldScalar::NAN, 0.0),
+    ] {
+        assert!(
+            world
+                .try_create_body(BodyDef::static_body().position(position))
+                .is_err()
+        );
+        world
+            .body_mut(body)
+            .unwrap()
+            .set_transform(position, Rot::IDENTITY);
+        assert_eq!(world.body(body).unwrap().position(), Position::ZERO);
+    }
+
+    let axis_span = if cfg!(feature = "double-precision") {
+        8.0e7
+    } else {
+        8.0e4
+    };
+    let diagonal = Segment::new(Vec2::ZERO, [axis_span, axis_span]);
+    world.create_segment_shape(body, def, diagonal).unwrap();
+    world.body_mut(body).unwrap().set_transform(
+        Position::ZERO,
+        Rot::from_radians(-std::f32::consts::FRAC_PI_4),
+    );
+    assert_eq!(world.body(body).unwrap().rotation(), Rot::IDENTITY);
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn broad_phase_rejects_bounds_inflated_by_outward_float_rounding() {
+    let mut world = World::default();
+    let unsafe_origin = Position::new(2.0e15 + 0.25, 0.0);
+    assert!(unsafe_origin.to_vec2_lossy().is_finite());
+    assert!(
+        world
+            .try_create_body(BodyDef::static_body().position(unsafe_origin))
+            .is_err()
+    );
+    let unrepresentable_origin = Position::new(1.0e40, 0.0);
+    assert!(
+        world
+            .try_create_body(BodyDef::static_body().position(unrepresentable_origin))
+            .is_err()
+    );
+
+    let safe_origin = Position::new(10_000_000.25, -10_000_000.25);
+    let anchor = world.create_body(BodyDef::static_body().position(safe_origin));
+    let shape = world
+        .create_circle_shape(anchor, ShapeDef::default(), Circle::unit(0.5))
+        .unwrap();
+    world
+        .body_mut(anchor)
+        .unwrap()
+        .set_transform(unsafe_origin, Rot::IDENTITY);
+    assert_eq!(world.body(anchor).unwrap().position(), safe_origin);
+    assert!(world.shape(shape).unwrap().bounds().is_valid());
+}
+
+#[test]
+fn shape_local_queries_reject_invalid_rays_and_distance_overflow() {
+    let mut world = World::default();
+    let body = world.create_body(BodyDef::static_body());
+    let shape = world
+        .create_circle_shape(body, ShapeDef::default(), Circle::unit(1.0))
+        .unwrap();
+    let shape = world.shape(shape).unwrap();
+    for origin in [
+        Position::new(0.0, boxdd::WorldScalar::INFINITY),
+        Position::new(boxdd::WorldScalar::NAN, 0.0),
+    ] {
+        assert!(catch_unwind(AssertUnwindSafe(|| shape.cast_ray(origin, Vec2::X))).is_err());
+    }
+    assert!(
+        catch_unwind(AssertUnwindSafe(
+            || shape.cast_ray(Position::ZERO, [0.0, f32::NAN])
+        ))
+        .is_err()
+    );
+    let distant = Position::new(1.0e20, 0.0);
+    assert!(catch_unwind(AssertUnwindSafe(|| shape.closest_point(distant))).is_err());
+    assert_eq!(
+        shape.closest_point(Position::new(2.0, 0.0)),
+        Position::new(1.0, 0.0)
+    );
+}
+
+#[test]
+fn overflowing_fluid_forces_leave_body_motion_unchanged() {
+    let mut world = World::default();
+    let body = world.create_body(BodyDef::dynamic().position(Position::new(0.0, -4.0)));
+    let shape = world
+        .create_circle_shape(body, ShapeDef::default(), Circle::unit(2.0))
+        .unwrap();
+    world.step(DT, 4);
+    let mut shape = world.shape_mut(shape).unwrap();
+    let velocity = shape.body().linear_velocity();
+    shape.apply_wind([f32::MAX, 0.0], 1.0, 0.0, true);
+    shape.apply_wind([1.0e18, 0.0], 1.0, f32::MAX, true);
+    shape.apply_buoyancy(
+        Vec2::Y,
+        Position::ZERO,
+        f32::MAX,
+        Vec2::ZERO,
+        0.0,
+        0.0,
+        true,
+    );
+    shape.apply_buoyancy(
+        Vec2::Y,
+        Position::ZERO,
+        f32::MAX / 32.0,
+        Vec2::ZERO,
+        0.0,
+        0.0,
+        true,
+    );
+    world.set_gravity(Vec2::ZERO);
+    world.step(DT, 4);
+    assert_eq!(world.body(body).unwrap().linear_velocity(), velocity);
+    assert_eq!(world.body(body).unwrap().angular_velocity(), 0.0);
+}
+
+#[test]
+fn fallible_polygon_constructors_reject_invalid_geometry() {
+    assert!(Polygon::try_box(0.0, 1.0).is_err());
+    assert!(Polygon::try_square(f32::INFINITY).is_err());
+    assert!(Polygon::try_rounded_box(1.0, 1.0, -1.0).is_err());
+    assert!(Polygon::try_offset_box(1.0, 1.0, [f32::NAN, 0.0], Rot::IDENTITY).is_err());
+    assert!(
+        Polygon::try_offset_rounded_box(1.0, 1.0, Vec2::ZERO, Rot::IDENTITY, f32::MAX).is_err()
+    );
+    assert!(
+        Polygon::square(1.0)
+            .try_transformed(Transform::new([f32::MAX, 0.0], Rot::IDENTITY))
+            .is_err()
+    );
 }

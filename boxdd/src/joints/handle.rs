@@ -5,6 +5,7 @@ use boxdd_sys::ffi;
 use crate::core::callback_guard::assert_not_in_callback;
 use crate::core::user_data::UserDataKind;
 use crate::math::is_non_negative;
+use crate::tuning::{is_valid_damping_ratio, is_valid_hertz};
 use crate::{BodyId, ConstraintTuning, Error, JointId, Result, Transform, Vec2, World};
 
 use super::JointType;
@@ -29,6 +30,11 @@ impl<'w> JointRef<'w> {
     #[must_use]
     pub const fn id(&self) -> JointId {
         self.id
+    }
+
+    #[must_use]
+    pub const fn world(&self) -> &'w World {
+        self.world
     }
 
     #[must_use]
@@ -105,7 +111,8 @@ impl<'w> JointRef<'w> {
 
     /// Linear constraint error in world length units, based on the joint anchors. Motion locks
     /// measure along the locked axes of joint frame A. Box2D's prismatic and wheel diagnostics
-    /// project onto body A's local axes. Mover and pogo joints report zero.
+    /// project onto body A's local axes, ignoring the rotation of the joint's local frame.
+    /// Mover and pogo joints report zero.
     #[must_use]
     pub fn linear_separation(&self) -> f32 {
         match self.joint_type() {
@@ -114,8 +121,8 @@ impl<'w> JointRef<'w> {
         }
     }
 
-    /// Angular constraint error in radians. Box2D uses the relative rotation of the bodies
-    /// for this diagnostic. Prismatic and rigid weld joints report a signed angle, while
+    /// Angular constraint error in radians. Box2D 3.3 uses the relative rotation of the bodies
+    /// and ignores local-frame rotation for this diagnostic. Prismatic and rigid weld joints report a signed angle, while
     /// revolute joints report the amount past an active limit. Mover and pogo joints report zero.
     #[must_use]
     pub fn angular_separation(&self) -> f32 {
@@ -187,6 +194,7 @@ impl JointMut<'_> {
 
     forward_joint_getters! {
         id() -> JointId;
+        world() -> &World;
         joint_type() -> JointType;
         body_a() -> BodyId;
         body_b() -> BodyId;
@@ -203,16 +211,14 @@ impl JointMut<'_> {
     }
 
     pub fn set_local_frame_a(&mut self, frame: Transform) {
-        let frame = frame.into();
-        if unsafe { ffi::b2IsValidTransform(frame) } {
-            unsafe { ffi::b2Joint_SetLocalFrameA(self.raw_mut(), frame) };
+        if frame.is_valid() {
+            unsafe { ffi::b2Joint_SetLocalFrameA(self.raw_mut(), frame.into()) };
         }
     }
 
     pub fn set_local_frame_b(&mut self, frame: Transform) {
-        let frame = frame.into();
-        if unsafe { ffi::b2IsValidTransform(frame) } {
-            unsafe { ffi::b2Joint_SetLocalFrameB(self.raw_mut(), frame) };
+        if frame.is_valid() {
+            unsafe { ffi::b2Joint_SetLocalFrameB(self.raw_mut(), frame.into()) };
         }
     }
 
@@ -221,7 +227,7 @@ impl JointMut<'_> {
     }
 
     pub fn set_constraint_tuning(&mut self, tuning: ConstraintTuning) {
-        if is_non_negative(tuning.hertz) && is_non_negative(tuning.damping_ratio) {
+        if is_valid_hertz(tuning.hertz) && is_valid_damping_ratio(tuning.damping_ratio) {
             unsafe {
                 ffi::b2Joint_SetConstraintTuning(self.raw_mut(), tuning.hertz, tuning.damping_ratio)
             };
@@ -288,7 +294,14 @@ impl JointMut<'_> {
 
     /// Destroy this joint and release its user data.
     pub fn destroy(mut self) {
-        unsafe { ffi::b2DestroyJoint(self.raw_mut()) };
+        let raw = self.raw_mut();
+        if !self.as_ref().collide_connected() {
+            unsafe { ffi::b2Joint_SetCollideConnected(raw, true) };
+        }
+        unsafe { ffi::b2DestroyJoint(raw) };
+        self.world
+            .joints_without_draw_extras
+            .retain(|&id| id != self.id);
         self.clear_user_data();
     }
 
@@ -302,13 +315,13 @@ impl World {
     /// Borrow a joint by ID if it is live and belongs to this world.
     #[must_use]
     pub fn joint(&self, id: JointId) -> Option<JointRef<'_>> {
-        self.checked_joint(id).ok()
+        self.try_joint(id).ok()
     }
 
     /// Borrow a joint exclusively if it is live and belongs to this world.
     #[must_use]
     pub fn joint_mut(&mut self, id: JointId) -> Option<JointMut<'_>> {
-        self.checked_joint_mut(id).ok()
+        self.try_joint_mut(id).ok()
     }
 
     /// Destroy a live joint in this world and release its user data.
@@ -321,12 +334,14 @@ impl World {
         }
     }
 
-    pub(super) fn checked_joint(&self, id: JointId) -> Result<JointRef<'_>> {
+    /// Borrow a live joint, returning an error for a foreign or stale ID.
+    pub fn try_joint(&self, id: JointId) -> Result<JointRef<'_>> {
         self.check_joint(id)?;
         Ok(JointRef { world: self, id })
     }
 
-    pub(super) fn checked_joint_mut(&mut self, id: JointId) -> Result<JointMut<'_>> {
+    /// Borrow a live joint exclusively, returning an error for a foreign or stale ID.
+    pub fn try_joint_mut(&mut self, id: JointId) -> Result<JointMut<'_>> {
         self.check_joint(id)?;
         Ok(JointMut { world: self, id })
     }
@@ -366,12 +381,12 @@ macro_rules! typed_joint {
         impl $crate::World {
             #[doc = concat!("Borrow a live [`crate::JointType::", stringify!($kind), "`] joint by ID.")]
             pub fn $world_ref(&self, id: $crate::JointId) -> $crate::Result<$ref<'_>> {
-                self.checked_joint(id)?.$convert()
+                self.try_joint(id)?.$convert()
             }
 
             #[doc = concat!("Borrow a live [`crate::JointType::", stringify!($kind), "`] joint exclusively.")]
             pub fn $world_mut(&mut self, id: $crate::JointId) -> $crate::Result<$mut<'_>> {
-                self.checked_joint_mut(id)?.$convert()
+                self.try_joint_mut(id)?.$convert()
             }
         }
 
@@ -421,14 +436,14 @@ macro_rules! typed_joint {
     (@setter $setter:ident($arg:ident: Vec2) = $write:ident) => {
         pub fn $setter(&mut self, $arg: impl Into<$crate::Vec2>) {
             let $arg = $arg.into();
-            if $arg.is_finite() {
+            if joint_value_is_valid!(Vec2, $arg) {
                 unsafe { boxdd_sys::ffi::$write(self.0.raw_mut(), $arg.into()) };
             }
         }
     };
-    (@setter $setter:ident($arg:ident: f32) = $write:ident) => {
+    (@setter $setter:ident($arg:ident: $class:ident) = $write:ident) => {
         pub fn $setter(&mut self, $arg: f32) {
-            if $arg.is_finite() {
+            if joint_value_is_valid!($class, $arg) {
                 unsafe { boxdd_sys::ffi::$write(self.0.raw_mut(), $arg) };
             }
         }

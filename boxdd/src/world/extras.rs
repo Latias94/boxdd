@@ -1,5 +1,7 @@
 //! World-level simulation effects.
 
+use core::borrow::Borrow;
+
 use boxdd_sys::ffi;
 
 use super::World;
@@ -65,8 +67,9 @@ impl ExplosionDef {
 
 impl World {
     /// Apply a radial impulse to circles, capsules, and polygons matching the mask.
-    pub fn explode(&mut self, def: &ExplosionDef) {
+    pub fn explode(&mut self, def: impl Borrow<ExplosionDef>) {
         assert_not_in_callback("World::explode");
+        let def = def.borrow();
         if !def.position.is_finite()
             || !is_non_negative(def.radius)
             || !is_non_negative(def.falloff)

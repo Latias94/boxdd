@@ -7,23 +7,20 @@ joint_definition! {
     /// frame B's y axis and applies the spring impulse along the world-space contact normal.
     PogoJointDef(b2PogoJointDef, b2DefaultPogoJointDef);
     create_pogo_joint => b2CreatePogoJoint;
+    axis;
+    track(joints_without_draw_extras);
     {
         /// World-space normal at the ground contact. Creation normalizes a nonzero normal.
         normal: Vec2 => normal,
-        spring_hertz: f32 => hertz,
-        spring_damping_ratio: f32 => dampingRatio,
-        rest_length: f32 => restLength,
-        max_tension_force: f32 => maxTensionForce,
-        max_compression_force: f32 => maxCompressionForce,
+        spring_hertz: hertz => hertz,
+        spring_damping_ratio: damping => dampingRatio,
+        rest_length: non_negative_f32 => restLength,
+        max_tension_force: non_negative_f32 => maxTensionForce,
+        max_compression_force: non_negative_f32 => maxCompressionForce,
         /// Warm-start impulse carried over from the previous pogo joint.
         impulse: f32 => impulse,
         /// Warm-start spring velocity carried over from the previous pogo joint.
         velocity: f32 => velocity,
-    }
-    validate(def) {
-        [def.rest_length, def.spring_hertz, def.spring_damping_ratio,
-         def.max_tension_force, def.max_compression_force].into_iter().all(|value| value >= 0.0)
-            => "pogo rest length, spring tuning, and force magnitudes must be nonnegative"
     }
     prepare(def, operation) {
         def.normal = def.normal.normalize_or_zero();
@@ -63,8 +60,8 @@ typed_joint! {
         impulse() -> f32 = b2PogoJoint_GetImpulse;
     }
     set {
-        set_rest_length(length: f32) = b2PogoJoint_SetRestLength;
-        set_spring_hertz(hertz: f32) = b2PogoJoint_SetSpringHertz;
-        set_spring_damping_ratio(ratio: f32) = b2PogoJoint_SetSpringDampingRatio;
+        set_rest_length(length: non_negative_f32) = b2PogoJoint_SetRestLength;
+        set_spring_hertz(hertz: hertz) = b2PogoJoint_SetSpringHertz;
+        set_spring_damping_ratio(ratio: damping) = b2PogoJoint_SetSpringDampingRatio;
     }
 }

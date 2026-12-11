@@ -2,7 +2,43 @@
 
 use boxdd_sys::ffi;
 
-use crate::math::Vec2;
+use crate::math::{Vec2, is_non_negative};
+
+const MAX_HERTZ: f32 = 1.0e6;
+const MAX_DAMPING_RATIO: f32 = 1.0e6;
+
+pub(crate) fn is_valid_hertz(value: f32) -> bool {
+    (0.0..=MAX_HERTZ).contains(&value)
+}
+
+pub(crate) fn is_valid_damping_ratio(value: f32) -> bool {
+    (0.0..=MAX_DAMPING_RATIO).contains(&value)
+}
+
+/// Largest duration that leaves headroom for the squared spring coefficients in `f32`.
+pub(crate) fn max_soft_step_duration() -> f32 {
+    f32::MAX.sqrt() / (4.0 * core::f32::consts::TAU * MAX_HERTZ)
+}
+
+/// Stiffness, damping, and maximum push speed for overlap resolution.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ContactTuning {
+    /// Contact stiffness in Hertz, from zero through `1.0e6`.
+    pub hertz: f32,
+    /// Dimensionless contact damping ratio, from zero through `1.0e6`.
+    pub damping_ratio: f32,
+    /// Maximum overlap resolution speed in world units per second.
+    pub push_speed: f32,
+}
+
+impl ContactTuning {
+    pub(crate) fn is_valid(self) -> bool {
+        is_valid_hertz(self.hertz)
+            && is_valid_damping_ratio(self.damping_ratio)
+            && is_non_negative(self.push_speed)
+    }
+}
 
 /// Surface material properties attached to a shape or chain segment.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -122,6 +158,12 @@ impl MassData {
             center: center.into(),
             rotational_inertia,
         }
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        is_non_negative(self.mass)
+            && self.center.is_finite()
+            && is_non_negative(self.rotational_inertia)
     }
 }
 

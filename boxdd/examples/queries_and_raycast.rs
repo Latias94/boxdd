@@ -35,19 +35,20 @@ fn inspect(world: &World, origin: Position) {
         .expect("near circle");
     let mut other_hit = None;
     world.cast_ray(origin, translation, filter, |hit| {
-        if hit.shape_id == closest.shape_id {
+        let shape = world.shape(hit.shape_id).expect("live ray hit");
+        if shape.id() == closest.shape_id {
             CastControl::Ignore
         } else {
-            other_hit = Some(hit);
+            other_hit = Some((hit.fraction, shape.body().name()));
             CastControl::Terminate
         }
     });
 
-    let mut sweep_fraction = 1.0;
+    let mut sweep_fraction = 1.0_f32;
     world.cast_shape(origin, &probe, translation, filter, |hit| {
         // Shorten the remaining sweep each time it finds a closer hit.
-        sweep_fraction = hit.fraction;
-        CastControl::Clip(hit.fraction)
+        sweep_fraction = sweep_fraction.min(hit.fraction);
+        CastControl::Clip(sweep_fraction)
     });
 
     let mut hits = Vec::with_capacity(4);
@@ -57,10 +58,10 @@ fn inspect(world: &World, origin: Position) {
     println!(
         "Found {broad_count} bounds overlaps, {exact_count} exact, and {far_count} after masking"
     );
+    let (other_fraction, name) = other_hit.expect("far circle");
     println!(
-        "Ray fractions {:.2} and {:.2} ({ray_count} hits). Closest sweep {sweep_fraction:.2} ({} hits).",
+        "Ray fractions {:.2} and {other_fraction:.2} ({name}, {ray_count} hits). Closest sweep {sweep_fraction:.2} ({} hits).",
         closest.fraction,
-        other_hit.expect("far circle").fraction,
         hits.len(),
     );
 }
@@ -68,8 +69,12 @@ fn inspect(world: &World, origin: Position) {
 fn main() -> boxdd::Result<()> {
     let mut world = World::default();
     let origin = Position::new(12.0, -3.0);
-    for (category, offset) in [(0b01, 2.0), (0b10, 6.0)] {
-        let body = world.create_body(BodyDef::static_body().position(origin + offset * Vec2::X));
+    for (category, offset, name) in [(0b01, 2.0, "near"), (0b10, 6.0, "far")] {
+        let body = world.create_body(
+            BodyDef::static_body()
+                .position(origin + offset * Vec2::X)
+                .name(name),
+        );
         let shape = ShapeDef::default().filter(Filter::default().category_bits(category));
         world.create_circle_shape(body, shape, Circle::unit(1.0))?;
     }

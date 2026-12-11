@@ -9,27 +9,27 @@ joint_definition! {
     /// Connect two anchors with a fixed distance or a linear spring.
     DistanceJointDef(b2DistanceJointDef, b2DefaultDistanceJointDef);
     create_distance_joint => b2CreateDistanceJoint;
+    anchor;
     {
         /// Rest length in metres. Box2D clamps it to a stable minimum.
-        rest_length: f32 => length,
+        rest_length: positive_f32 => length,
         /// Enable the spring. The motor and limits also require the spring to be enabled.
         enable_spring: bool => enableSpring,
         /// Lower spring force in newtons. Negative values allow tension.
         lower_spring_force: f32 => lowerSpringForce,
         /// Upper spring force in newtons. Positive values allow compression.
         upper_spring_force: f32 => upperSpringForce,
-        spring_hertz: f32 => hertz,
-        spring_damping_ratio: f32 => dampingRatio,
+        spring_hertz: hertz => hertz,
+        spring_damping_ratio: damping => dampingRatio,
         enable_limit: bool => enableLimit,
         min_length: f32 => minLength,
         max_length: f32 => maxLength,
         enable_motor: bool => enableMotor,
-        max_motor_force: f32 => maxMotorForce,
+        max_motor_force: non_negative_f32 => maxMotorForce,
         target_motor_speed: f32 => motorSpeed,
     }
     validate(def) {
-        def.rest_length > 0.0 && def.lower_spring_force <= def.upper_spring_force
-            => "expected a positive rest length and an ordered spring force range"
+        def.lower_spring_force <= def.upper_spring_force => "expected an ordered spring force range"
     }
     prepare(def, operation) {
         (def.min_length, def.max_length) = ordered_limits(def.min_length, def.max_length)
@@ -109,14 +109,14 @@ typed_joint! {
         current_length() -> f32 = b2DistanceJoint_GetCurrentLength;
     }
     set {
-        set_rest_length(length: f32) = b2DistanceJoint_SetRestLength;
+        set_rest_length(length: positive_f32) = b2DistanceJoint_SetRestLength;
         enable_spring(flag: bool) = b2DistanceJoint_EnableSpring;
-        set_spring_hertz(hertz: f32) = b2DistanceJoint_SetSpringHertz;
-        set_spring_damping_ratio(ratio: f32) = b2DistanceJoint_SetSpringDampingRatio;
+        set_spring_hertz(hertz: hertz) = b2DistanceJoint_SetSpringHertz;
+        set_spring_damping_ratio(ratio: damping) = b2DistanceJoint_SetSpringDampingRatio;
         enable_limit(flag: bool) = b2DistanceJoint_EnableLimit;
         enable_motor(flag: bool) = b2DistanceJoint_EnableMotor;
         set_target_motor_speed(speed: f32) = b2DistanceJoint_SetTargetMotorSpeed;
-        set_max_motor_force(force: f32) = b2DistanceJoint_SetMaxMotorForce;
+        set_max_motor_force(force: non_negative_f32) = b2DistanceJoint_SetMaxMotorForce;
     }
 }
 

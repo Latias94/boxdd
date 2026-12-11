@@ -1,6 +1,6 @@
 //! Read move, contact, sensor, and joint threshold events after stepping.
 
-use boxdd::{BodyDef, Circle, JointBase, Polygon, Position, ShapeDef, WeldJointDef, World};
+use boxdd::{BodyDef, Circle, Polygon, Position, ShapeDef, WeldJointDef, World};
 
 fn main() -> boxdd::Result<()> {
     let mut world = World::default();
@@ -32,22 +32,23 @@ fn main() -> boxdd::Result<()> {
     let anchor = Position::new(4.0, 2.0);
     let weight = world.create_body(BodyDef::dynamic().position(anchor));
     world.create_circle_shape(weight, ShapeDef::default(), Circle::unit(0.3))?;
-    let base = JointBase::from_world_anchor(&world, ground, weight, anchor)?.force_threshold(0.1);
-    let weld = world.create_weld_joint(WeldJointDef::new(base))?;
+    let weld = world.create_weld_joint(
+        WeldJointDef::from_world_anchor(&world, ground, weight, anchor)?.force_threshold(0.1),
+    )?;
 
     world.step(1.0 / 60.0, 4);
     let moves = world.body_events();
     let contacts = world.contact_events();
     let sensors = world.sensor_events();
     let joints = world.joint_events();
-    assert!(moves.iter().any(|event| event.body_id == ball));
+    assert!((&moves).into_iter().any(|event| event.body_id == ball));
     assert!(
         sensors
             .begin
             .iter()
             .any(|event| event.sensor_shape == sensor && event.visitor_shape == visitor)
     );
-    assert!(joints.iter().any(|event| event.joint_id == weld));
+    assert!(joints.as_ref().iter().any(|event| event.joint_id == weld));
     let impact = contacts.hit.first().expect("ball hit the floor");
     println!(
         "Moves {}, contact begins {}, impact {:.1} m/s, sensor begins {}, joint events {}",

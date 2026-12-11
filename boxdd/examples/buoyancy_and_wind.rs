@@ -27,7 +27,7 @@ fn main() -> boxdd::Result<()> {
     let position = float.position();
     let drift = float.linear_velocity().x;
     world.explode(
-        &ExplosionDef::default()
+        ExplosionDef::default()
             .position(position - 2.0 * Vec2::X)
             .radius(3.0)
             .falloff(1.0)

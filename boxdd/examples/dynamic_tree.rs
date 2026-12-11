@@ -3,7 +3,7 @@
 use boxdd::{Aabb, DynamicTree, TreeBoxCastInput, TreeRayCastInput, Vec2};
 
 fn main() {
-    let mut tree = DynamicTree::new(8);
+    let mut tree = DynamicTree::default();
     let solid = 0b01;
     let decoration = 0b10;
     let half_size = Vec2::splat(0.5);
@@ -31,6 +31,8 @@ fn main() {
     let mut candidates = Vec::with_capacity(8);
     tree.overlap_aabb_into(Aabb::new([0.0, -1.0], [8.0, 2.0]), solid, &mut candidates);
     let overlaps = candidates.len();
+    tree.overlap_aabb_unfiltered_into(Aabb::new([0.0, -1.0], [8.0, 2.0]), &mut candidates);
+    assert_eq!(candidates.len(), overlaps);
 
     // Casts return AABB candidates. An application can then test its actual geometry.
     let translation = 8.0 * Vec2::X;
@@ -49,6 +51,7 @@ fn main() {
     let box_candidates = candidates.len();
 
     tree.destroy_proxy(moving);
+    assert!(!tree.is_valid(moving));
     println!(
         "Rebuilt {rebuilt} leaves and retained {} proxy after deletion",
         tree.proxy_count()

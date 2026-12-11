@@ -12,6 +12,7 @@ pub use chain::{
 };
 pub use def::ShapeDef;
 pub use geometry::*;
+pub(crate) use runtime::valid_world_bounds;
 pub use runtime::{ShapeMut, ShapeRef, WorldCastOutput};
 
 /// Geometric kind of a Box2D shape.

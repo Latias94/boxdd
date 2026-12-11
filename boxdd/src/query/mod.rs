@@ -15,6 +15,7 @@ use crate::{
 
 /// Broad-phase traversal counters for a spatial query.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TreeStats {
     pub node_visits: i32,
     pub leaf_visits: i32,
@@ -61,18 +62,19 @@ pub enum CastControl {
 }
 
 impl CastControl {
-    fn into_raw(self) -> f32 {
+    fn into_raw(self, max_fraction: f32) -> f32 {
         match self {
             Self::Ignore => -1.0,
             Self::Terminate => 0.0,
-            Self::Clip(fraction) => fraction,
-            Self::Continue => 1.0,
+            Self::Clip(fraction) if fraction.is_finite() => fraction.clamp(0.0, max_fraction),
+            Self::Clip(_) | Self::Continue => max_fraction,
         }
     }
 }
 
 /// Contact with a capsule mover. The plane and point are relative to the query origin.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlaneResult {
     pub plane: Plane,
     pub point: Vec2,
@@ -82,6 +84,7 @@ pub struct PlaneResult {
 /// Constraint for the capsule mover plane solver.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollisionPlane {
     pub plane: Plane,
     /// Maximum positional correction. Use `f32::MAX` for a rigid plane.
@@ -132,6 +135,7 @@ const _: () = {
 
 /// Corrected translation and iteration count from the mover plane solver.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlaneSolverResult {
     pub translation: Vec2,
     pub iteration_count: i32,
@@ -144,15 +148,18 @@ pub fn solve_planes(
     planes: &mut [CollisionPlane],
 ) -> PlaneSolverResult {
     ensure_runtime_initialized();
+    let target_delta = target_delta.into();
+    assert!(
+        target_delta.is_finite()
+            && planes.iter().all(|plane| plane.plane.is_valid()
+                && plane.push_limit.is_finite()
+                && plane.push_limit >= 0.0),
+        "invalid plane solver input"
+    );
     let count = i32::try_from(planes.len()).expect("too many collision planes");
     // SAFETY: The layouts match and the slice is exclusively borrowed for the call.
-    let result = unsafe {
-        ffi::b2SolvePlanes(
-            target_delta.into().into(),
-            planes.as_mut_ptr().cast(),
-            count,
-        )
-    };
+    let result =
+        unsafe { ffi::b2SolvePlanes(target_delta.into(), planes.as_mut_ptr().cast(), count) };
     PlaneSolverResult {
         translation: result.delta.into(),
         iteration_count: result.iterationCount,
@@ -162,9 +169,11 @@ pub fn solve_planes(
 /// Remove velocity into planes that applied a push and have clipping enabled.
 #[must_use]
 pub fn clip_vector(vector: impl Into<Vec2>, planes: &[CollisionPlane]) -> Vec2 {
+    let vector = vector.into();
+    assert!(vector.is_finite(), "invalid vector clipping input");
     let count = i32::try_from(planes.len()).expect("too many collision planes");
     // SAFETY: The layouts match and Box2D reads only the supplied slice.
-    unsafe { ffi::b2ClipVector(vector.into().into(), planes.as_ptr().cast(), count) }.into()
+    unsafe { ffi::b2ClipVector(vector.into(), planes.as_ptr().cast(), count) }.into()
 }
 
 struct QueryCallback<'a, F> {
@@ -243,10 +252,10 @@ unsafe extern "C" fn cast_callback<F: FnMut(CastHit) -> CastControl>(
             normal: normal.into(),
             fraction,
         })
-        .into_raw()
+        .into_raw(context.max_fraction)
     });
     // Box2D forwards the last accepted fraction to the next body-type tree.
-    if (0.0..=1.0).contains(&control) {
+    if (0.0..=context.max_fraction).contains(&control) {
         context.max_fraction = context.max_fraction.min(control);
         context.max_fraction
     } else {
@@ -292,7 +301,10 @@ impl World {
         assert_not_in_callback("World::overlap_aabb");
         let origin = origin.into();
         assert!(
-            origin.is_finite() && aabb.is_valid(),
+            valid_query_origin(origin)
+                && aabb.is_valid()
+                && valid_query_origin(origin + aabb.lower)
+                && valid_query_origin(origin + aabb.upper),
             "invalid overlap AABB or origin"
         );
         let mut context = QueryCallback::new(self, callback);
@@ -349,7 +361,7 @@ impl World {
     ) -> TreeStats {
         assert_not_in_callback("World::overlap_shape");
         let origin = origin.into();
-        assert!(origin.is_finite(), "invalid overlap origin");
+        assert!(valid_query_origin(origin), "invalid overlap origin");
         let mut context = QueryCallback::new(self, callback);
         let stats = unsafe {
             ffi::b2World_OverlapShape(
@@ -499,6 +511,9 @@ impl World {
     }
 
     /// Sweep a shape proxy whose points are relative to `origin`. Hit points are world positions.
+    ///
+    /// The broad-phase boxes are `f32`, including with `double-precision`. At large coordinates,
+    /// hit candidates are subject to `f32` rounding of the world bounds and sweep endpoints.
     pub fn cast_shape<F: FnMut(CastHit) -> CastControl>(
         &self,
         origin: impl Into<Position>,
@@ -568,8 +583,8 @@ impl World {
         assert_not_in_callback("World::cast_mover");
         let (origin, translation) = cast_motion(origin, translation);
         assert!(
-            mover.radius.is_finite() && mover.radius > 2.0 * linear_slop(),
-            "mover radius must exceed twice Box2D's linear slop"
+            mover.is_valid() && mover.radius > 2.0 * linear_slop(),
+            "expected finite mover geometry with radius greater than twice Box2D's linear slop"
         );
         unsafe {
             ffi::b2World_CastMover(
@@ -593,7 +608,8 @@ impl World {
     ) {
         assert_not_in_callback("World::collide_mover");
         let origin = origin.into();
-        assert!(origin.is_finite(), "invalid mover origin");
+        assert!(valid_query_origin(origin), "invalid mover origin");
+        assert!(mover.is_valid(), "invalid mover capsule");
         let mut context = MoverCallback {
             query: QueryCallback::new(self, callback),
             origin,
@@ -625,16 +641,38 @@ impl World {
             true
         });
     }
+
+    /// Collect every plane from a capsule mover collision query.
+    #[must_use]
+    pub fn collide_mover_all(
+        &self,
+        origin: impl Into<Position>,
+        mover: &Capsule,
+        filter: QueryFilter,
+    ) -> Vec<(ShapeId, PlaneResult)> {
+        let mut hits = Vec::new();
+        self.collide_mover(origin, mover, filter, |shape, plane| {
+            hits.push((shape, plane));
+            true
+        });
+        hits
+    }
 }
 
 fn cast_motion(origin: impl Into<Position>, translation: impl Into<Vec2>) -> (Position, Vec2) {
     let origin = origin.into();
     let translation = translation.into();
     assert!(
-        origin.is_finite() && translation.is_finite(),
+        valid_query_origin(origin)
+            && translation.is_finite()
+            && (origin.to_vec2_lossy() + translation).is_finite(),
         "invalid cast origin or translation"
     );
     (origin, translation)
+}
+
+fn valid_query_origin(origin: Position) -> bool {
+    origin.is_finite() && origin.to_vec2_lossy().is_finite()
 }
 
 #[cfg(test)]

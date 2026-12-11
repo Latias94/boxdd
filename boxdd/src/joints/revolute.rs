@@ -6,18 +6,19 @@ joint_definition! {
     /// Keep both anchors together while allowing relative rotation around the pivot.
     RevoluteJointDef(b2RevoluteJointDef, b2DefaultRevoluteJointDef);
     create_revolute_joint => b2CreateRevoluteJoint;
+    axis;
     {
         /// Angle the spring drives toward, in radians.
         target_angle: f32 => targetAngle,
         enable_spring: bool => enableSpring,
-        spring_hertz: f32 => hertz,
-        spring_damping_ratio: f32 => dampingRatio,
-        max_spring_torque: f32 => maxSpringTorque,
+        spring_hertz: hertz => hertz,
+        spring_damping_ratio: damping => dampingRatio,
+        max_spring_torque: non_negative_f32 => maxSpringTorque,
         enable_limit: bool => enableLimit,
         lower_angle: f32 => lowerAngle,
         upper_angle: f32 => upperAngle,
         enable_motor: bool => enableMotor,
-        max_motor_torque: f32 => maxMotorTorque,
+        max_motor_torque: non_negative_f32 => maxMotorTorque,
         target_motor_speed: f32 => motorSpeed,
     }
     validate(def) {
@@ -56,13 +57,13 @@ typed_joint! {
     }
     set {
         enable_spring(flag: bool) = b2RevoluteJoint_EnableSpring;
-        set_spring_hertz(hertz: f32) = b2RevoluteJoint_SetSpringHertz;
-        set_spring_damping_ratio(ratio: f32) = b2RevoluteJoint_SetSpringDampingRatio;
-        set_max_spring_torque(torque: f32) = b2RevoluteJoint_SetMaxSpringTorque;
+        set_spring_hertz(hertz: hertz) = b2RevoluteJoint_SetSpringHertz;
+        set_spring_damping_ratio(ratio: damping) = b2RevoluteJoint_SetSpringDampingRatio;
+        set_max_spring_torque(torque: non_negative_f32) = b2RevoluteJoint_SetMaxSpringTorque;
         enable_limit(flag: bool) = b2RevoluteJoint_EnableLimit;
         enable_motor(flag: bool) = b2RevoluteJoint_EnableMotor;
         set_target_motor_speed(speed: f32) = b2RevoluteJoint_SetTargetMotorSpeed;
-        set_max_motor_torque(torque: f32) = b2RevoluteJoint_SetMaxMotorTorque;
+        set_max_motor_torque(torque: non_negative_f32) = b2RevoluteJoint_SetMaxMotorTorque;
     }
 }
 

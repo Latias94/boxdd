@@ -73,15 +73,16 @@ fn main() -> boxdd::Result<()> {
     world.create_polygon_shape(
         frame,
         ShapeDef::default(),
-        Polygon::offset_box(0.4, 0.4, center.relative_to(Position::ZERO), Rot::IDENTITY),
+        Polygon::try_offset_box(0.4, 0.4, center.relative_to(Position::ZERO), Rot::IDENTITY)?,
     )?;
     world
         .body_mut(filtered)
         .expect("filtered payload")
         .set_gravity_scale(0.0);
-    let filter = world.create_filter_joint(FilterJointDef::from_world_anchor(
-        &world, frame, filtered, center,
-    )?)?;
+    let filter = world.create_filter_joint(
+        FilterJointDef::from_world_anchor(&world, frame, filtered, center)?
+            .collide_connected(false),
+    )?;
 
     // Mover drives each linear axis, Pogo springs along a normal, and MotionLock locks axes.
     let (body, center) = payload(&mut world, 28.0)?;
@@ -114,7 +115,7 @@ fn main() -> boxdd::Result<()> {
     let kinds = [
         distance, revolute, prismatic, weld, wheel, motor, filter, mover, pogo, lock,
     ]
-    .map(|joint| world.joint(joint).expect("live joint").joint_type());
+    .map(|joint| world.try_joint(joint).expect("live joint").joint_type());
     assert!(
         world
             .body(filtered)
@@ -122,9 +123,7 @@ fn main() -> boxdd::Result<()> {
             .contact_data()
             .is_empty()
     );
-    let mut filter = world.filter_joint_mut(filter)?;
-    filter.set_collide_connected(true);
-    filter.wake_bodies();
+    assert!(world.destroy_joint(filter));
     world.step(1.0 / 60.0, 4);
     let contacts = world
         .body(filtered)
@@ -132,7 +131,7 @@ fn main() -> boxdd::Result<()> {
         .contact_data()
         .len();
     assert!(contacts > 0);
-    println!("Filter joint allowed {contacts} contacts after enabling collision");
+    println!("Found {contacts} contacts after removing the filter joint");
     println!("Simulated {kinds:?}");
     println!(
         "Hinge {:.2} rad, slider {:.2} m, pogo spring {:.2} m",

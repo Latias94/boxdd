@@ -1,15 +1,18 @@
+use core::fmt;
+use std::borrow::Borrow;
 use std::ffi::CStr;
 
 use boxdd_sys::ffi;
 
 use super::def::{BodyDef, BodyType, body_name};
 use crate::contact::ContactData;
-use crate::core::callback_guard::assert_not_in_callback;
+use crate::core::callback_guard::check_not_in_callback;
 use crate::core::ffi_vec::collect_ffi_vec;
 use crate::core::user_data::UserDataKind;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::{BodyId, JointId, ShapeId};
 use crate::math::{Aabb, Position, Rot, Vec2, WorldTransform, atan2, is_non_negative};
+use crate::shapes::valid_world_bounds;
 use crate::tuning::MassData;
 use crate::world::World;
 
@@ -26,41 +29,70 @@ pub struct BodyMut<'w> {
     id: BodyId,
 }
 
+impl fmt::Debug for BodyRef<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BodyRef")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for BodyMut<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BodyMut")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
 impl World {
-    /// Create a rigid body and return its world-branded identifier.
+    /// Create a rigid body from an owned or borrowed definition.
     ///
     /// # Panics
     /// Panics if the definition contains invalid values or the name contains a NUL byte.
     #[must_use]
-    pub fn create_body(&mut self, def: BodyDef) -> BodyId {
-        assert_not_in_callback("World::create_body");
-        assert!(
-            def.position.is_finite()
-                && def.rotation.is_valid()
-                && def.linear_velocity.is_finite()
-                && def.angular_velocity.is_finite()
-                && def.gravity_scale.is_finite()
-                && [
-                    def.linear_damping,
-                    def.angular_damping,
-                    def.sleep_threshold,
-                    def.safety_factor
-                ]
-                .into_iter()
-                .all(is_non_negative),
-            "invalid BodyDef"
-        );
-        let name = def
-            .name
-            .as_deref()
-            .map(body_name)
-            .transpose()
-            .expect("invalid body name");
+    pub fn create_body(&mut self, def: impl Borrow<BodyDef>) -> BodyId {
+        self.try_create_body(def).expect("invalid BodyDef")
+    }
+
+    /// Create a body after validating its definition and native coordinate range.
+    pub fn try_create_body(&mut self, def: impl Borrow<BodyDef>) -> Result<BodyId> {
+        const OPERATION: &str = "World::try_create_body";
+        check_not_in_callback()?;
+        let def = def.borrow();
+        if !(valid_body_transform(WorldTransform::new(def.position, def.rotation))
+            && def.linear_velocity.is_finite()
+            && def.angular_velocity.is_finite()
+            && def.gravity_scale.is_finite()
+            && [
+                def.linear_damping,
+                def.angular_damping,
+                def.sleep_threshold,
+                def.safety_factor,
+            ]
+            .into_iter()
+            .all(is_non_negative))
+        {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid BodyDef or coordinates outside the native range",
+            ));
+        }
+        let name = def.name.as_deref().map(body_name).transpose()?;
         let mut raw = def.to_raw();
         if let Some(name) = &name {
             raw.name = name.as_ptr();
         }
-        self.wrap_body(unsafe { ffi::b2CreateBody(self.raw(), &raw) })
+        let raw = unsafe { ffi::b2CreateBody(self.raw(), &raw) };
+        if raw.index1 == 0 {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "body definition rejected",
+            ));
+        }
+        Ok(self.wrap_body(raw))
     }
 
     /// Destroy a body and its attached shapes, chains, and joints.
@@ -93,267 +125,475 @@ impl World {
     }
 }
 
-macro_rules! body_getters {
-    () => {
-        #[must_use]
-        pub const fn id(&self) -> BodyId {
-            self.id
-        }
-
-        #[must_use]
-        pub const fn world(&self) -> &World {
-            self.world
-        }
-
-        fn raw(&self) -> ffi::b2BodyId {
-            self.id.into_raw()
-        }
-
-        #[must_use]
-        pub fn body_type(&self) -> BodyType {
-            unsafe { ffi::b2Body_GetType(self.raw()) }.into()
-        }
-
-        /// The debug name. Unnamed bodies return an empty string.
-        #[must_use]
-        pub fn name(&self) -> &str {
-            let name = unsafe { CStr::from_ptr(ffi::b2Body_GetName(self.raw())) };
-            name.to_str().expect("body names are UTF-8")
-        }
-
-        #[must_use]
-        pub fn position(&self) -> Position {
-            unsafe { ffi::b2Body_GetPosition(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn rotation(&self) -> Rot {
-            unsafe { ffi::b2Body_GetRotation(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn transform(&self) -> WorldTransform {
-            unsafe { ffi::b2Body_GetTransform(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn local_point(&self, point: impl Into<Position>) -> Vec2 {
-            unsafe { ffi::b2Body_GetLocalPoint(self.raw(), point.into().into()) }.into()
-        }
-
-        #[must_use]
-        pub fn world_point(&self, point: impl Into<Vec2>) -> Position {
-            unsafe { ffi::b2Body_GetWorldPoint(self.raw(), point.into().into()) }.into()
-        }
-
-        #[must_use]
-        pub fn local_vector(&self, vector: impl Into<Vec2>) -> Vec2 {
-            unsafe { ffi::b2Body_GetLocalVector(self.raw(), vector.into().into()) }.into()
-        }
-
-        #[must_use]
-        pub fn world_vector(&self, vector: impl Into<Vec2>) -> Vec2 {
-            unsafe { ffi::b2Body_GetWorldVector(self.raw(), vector.into().into()) }.into()
-        }
-
-        #[must_use]
-        pub fn linear_velocity(&self) -> Vec2 {
-            unsafe { ffi::b2Body_GetLinearVelocity(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn angular_velocity(&self) -> f32 {
-            unsafe { ffi::b2Body_GetAngularVelocity(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn local_point_velocity(&self, point: impl Into<Vec2>) -> Vec2 {
-            unsafe { ffi::b2Body_GetLocalPointVelocity(self.raw(), point.into().into()) }.into()
-        }
-
-        #[must_use]
-        pub fn world_point_velocity(&self, point: impl Into<Position>) -> Vec2 {
-            unsafe { ffi::b2Body_GetWorldPointVelocity(self.raw(), point.into().into()) }.into()
-        }
-
-        #[must_use]
-        pub fn mass(&self) -> f32 {
-            unsafe { ffi::b2Body_GetMass(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn rotational_inertia(&self) -> f32 {
-            unsafe { ffi::b2Body_GetRotationalInertia(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn local_center_of_mass(&self) -> Vec2 {
-            unsafe { ffi::b2Body_GetLocalCenter(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn world_center_of_mass(&self) -> Position {
-            unsafe { ffi::b2Body_GetWorldCenter(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn mass_data(&self) -> MassData {
-            unsafe { ffi::b2Body_GetMassData(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn linear_damping(&self) -> f32 {
-            unsafe { ffi::b2Body_GetLinearDamping(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn angular_damping(&self) -> f32 {
-            unsafe { ffi::b2Body_GetAngularDamping(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn gravity_scale(&self) -> f32 {
-            unsafe { ffi::b2Body_GetGravityScale(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn is_awake(&self) -> bool {
-            unsafe { ffi::b2Body_IsAwake(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn is_sleeping_enabled(&self) -> bool {
-            unsafe { ffi::b2Body_IsSleepingEnabled(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn sleep_threshold(&self) -> f32 {
-            unsafe { ffi::b2Body_GetSleepThreshold(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn is_enabled(&self) -> bool {
-            unsafe { ffi::b2Body_IsEnabled(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn is_fixed_rotation(&self) -> bool {
-            unsafe { ffi::b2Body_IsFixedRotation(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn is_bullet(&self) -> bool {
-            unsafe { ffi::b2Body_IsBullet(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn is_contact_recycling_enabled(&self) -> bool {
-            unsafe { ffi::b2Body_IsContactRecyclingEnabled(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn safety_factor(&self) -> f32 {
-            unsafe { ffi::b2Body_GetSafetyFactor(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn min_extent(&self) -> f32 {
-            unsafe { ffi::b2Body_GetMinExtent(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn max_extent(&self) -> f32 {
-            unsafe { ffi::b2Body_GetMaxExtent(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn max_extent_from_origin(&self) -> f32 {
-            unsafe { ffi::b2Body_GetMaxExtentFromOrigin(self.raw()) }
-        }
-
-        #[must_use]
-        pub fn compute_bounds(&self) -> Aabb {
-            unsafe { ffi::b2Body_ComputeBounds(self.raw()) }.into()
-        }
-
-        #[must_use]
-        pub fn shape_count(&self) -> usize {
-            unsafe { ffi::b2Body_GetShapeCount(self.raw()) as usize }
-        }
-
-        #[must_use]
-        pub fn shapes(&self) -> Vec<ShapeId> {
-            // SAFETY: Box2D fills the prefix it reports, up to `capacity` IDs.
-            unsafe {
-                collect_ffi_vec(self.shape_count() as i32, |out, capacity| {
-                    ffi::b2Body_GetShapes(self.raw(), out, capacity)
-                })
-            }
-            .into_iter()
-            .map(|raw| self.world.wrap_shape(raw))
-            .collect()
-        }
-
-        #[must_use]
-        pub fn joint_count(&self) -> usize {
-            unsafe { ffi::b2Body_GetJointCount(self.raw()) as usize }
-        }
-
-        #[must_use]
-        pub fn joints(&self) -> Vec<JointId> {
-            // SAFETY: Box2D fills the prefix it reports, up to `capacity` IDs.
-            unsafe {
-                collect_ffi_vec(self.joint_count() as i32, |out, capacity| {
-                    ffi::b2Body_GetJoints(self.raw(), out, capacity)
-                })
-            }
-            .into_iter()
-            .map(|raw| self.world.wrap_joint(raw))
-            .collect()
-        }
-
-        #[must_use]
-        pub fn contact_capacity(&self) -> usize {
-            unsafe { ffi::b2Body_GetContactCapacity(self.raw()) as usize }
-        }
-
-        #[must_use]
-        pub fn contact_data(&self) -> Vec<ContactData> {
-            // SAFETY: Box2D fills the prefix it reports, up to `capacity` contacts.
-            unsafe {
-                collect_ffi_vec(self.contact_capacity() as i32, |out, capacity| {
-                    ffi::b2Body_GetContactData(self.raw(), out, capacity)
-                })
-            }
-            .into_iter()
-            .map(|raw| ContactData::from_raw(self.world, raw))
-            .collect()
-        }
-
-        #[must_use]
-        pub fn user_data<T: 'static>(&self) -> Option<&T> {
-            self.world.user_data_store().get(
-                UserDataKind::Body,
-                self.id.index1(),
-                self.id.generation(),
-            )
-        }
-    };
+fn valid_body_transform(transform: WorldTransform) -> bool {
+    valid_world_bounds(&[Vec2::ZERO], 0.0, transform)
 }
 
-impl BodyRef<'_> {
-    body_getters!();
+impl<'w> BodyRef<'w> {
+    #[must_use]
+    pub const fn id(&self) -> BodyId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn world(&self) -> &'w World {
+        self.world
+    }
+
+    fn raw(&self) -> ffi::b2BodyId {
+        self.id.into_raw()
+    }
+
+    #[must_use]
+    pub fn body_type(&self) -> BodyType {
+        unsafe { ffi::b2Body_GetType(self.raw()) }.into()
+    }
+
+    /// The debug name. Unnamed bodies return an empty string.
+    #[must_use]
+    pub fn name(&self) -> &'w str {
+        let name = unsafe { CStr::from_ptr(ffi::b2Body_GetName(self.raw())) };
+        name.to_str().expect("body names are UTF-8")
+    }
+
+    #[must_use]
+    pub fn position(&self) -> Position {
+        unsafe { ffi::b2Body_GetPosition(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn rotation(&self) -> Rot {
+        unsafe { ffi::b2Body_GetRotation(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn transform(&self) -> WorldTransform {
+        unsafe { ffi::b2Body_GetTransform(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn local_point(&self, point: impl Into<Position>) -> Vec2 {
+        unsafe { ffi::b2Body_GetLocalPoint(self.raw(), point.into().into()) }.into()
+    }
+
+    #[must_use]
+    pub fn world_point(&self, point: impl Into<Vec2>) -> Position {
+        unsafe { ffi::b2Body_GetWorldPoint(self.raw(), point.into().into()) }.into()
+    }
+
+    #[must_use]
+    pub fn local_vector(&self, vector: impl Into<Vec2>) -> Vec2 {
+        unsafe { ffi::b2Body_GetLocalVector(self.raw(), vector.into().into()) }.into()
+    }
+
+    #[must_use]
+    pub fn world_vector(&self, vector: impl Into<Vec2>) -> Vec2 {
+        unsafe { ffi::b2Body_GetWorldVector(self.raw(), vector.into().into()) }.into()
+    }
+
+    #[must_use]
+    pub fn linear_velocity(&self) -> Vec2 {
+        unsafe { ffi::b2Body_GetLinearVelocity(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn angular_velocity(&self) -> f32 {
+        unsafe { ffi::b2Body_GetAngularVelocity(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn local_point_velocity(&self, point: impl Into<Vec2>) -> Vec2 {
+        unsafe { ffi::b2Body_GetLocalPointVelocity(self.raw(), point.into().into()) }.into()
+    }
+
+    #[must_use]
+    pub fn world_point_velocity(&self, point: impl Into<Position>) -> Vec2 {
+        unsafe { ffi::b2Body_GetWorldPointVelocity(self.raw(), point.into().into()) }.into()
+    }
+
+    #[must_use]
+    pub fn mass(&self) -> f32 {
+        unsafe { ffi::b2Body_GetMass(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn rotational_inertia(&self) -> f32 {
+        unsafe { ffi::b2Body_GetRotationalInertia(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn local_center_of_mass(&self) -> Vec2 {
+        unsafe { ffi::b2Body_GetLocalCenter(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn world_center_of_mass(&self) -> Position {
+        unsafe { ffi::b2Body_GetWorldCenter(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn mass_data(&self) -> MassData {
+        unsafe { ffi::b2Body_GetMassData(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn linear_damping(&self) -> f32 {
+        unsafe { ffi::b2Body_GetLinearDamping(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn angular_damping(&self) -> f32 {
+        unsafe { ffi::b2Body_GetAngularDamping(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn gravity_scale(&self) -> f32 {
+        unsafe { ffi::b2Body_GetGravityScale(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn is_awake(&self) -> bool {
+        unsafe { ffi::b2Body_IsAwake(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn is_sleeping_enabled(&self) -> bool {
+        unsafe { ffi::b2Body_IsSleepingEnabled(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn sleep_threshold(&self) -> f32 {
+        unsafe { ffi::b2Body_GetSleepThreshold(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        unsafe { ffi::b2Body_IsEnabled(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn is_fixed_rotation(&self) -> bool {
+        unsafe { ffi::b2Body_IsFixedRotation(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn is_bullet(&self) -> bool {
+        unsafe { ffi::b2Body_IsBullet(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn is_contact_recycling_enabled(&self) -> bool {
+        unsafe { ffi::b2Body_IsContactRecyclingEnabled(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn safety_factor(&self) -> f32 {
+        unsafe { ffi::b2Body_GetSafetyFactor(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn min_extent(&self) -> f32 {
+        unsafe { ffi::b2Body_GetMinExtent(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn max_extent(&self) -> f32 {
+        unsafe { ffi::b2Body_GetMaxExtent(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn max_extent_from_origin(&self) -> f32 {
+        unsafe { ffi::b2Body_GetMaxExtentFromOrigin(self.raw()) }
+    }
+
+    #[must_use]
+    pub fn compute_bounds(&self) -> Aabb {
+        unsafe { ffi::b2Body_ComputeBounds(self.raw()) }.into()
+    }
+
+    #[must_use]
+    pub fn shape_count(&self) -> usize {
+        unsafe { ffi::b2Body_GetShapeCount(self.raw()) as usize }
+    }
+
+    #[must_use]
+    pub fn shapes(&self) -> Vec<ShapeId> {
+        // SAFETY: Box2D fills the prefix it reports, up to `capacity` IDs.
+        unsafe {
+            collect_ffi_vec(self.shape_count() as i32, |out, capacity| {
+                ffi::b2Body_GetShapes(self.raw(), out, capacity)
+            })
+        }
+        .into_iter()
+        .map(|raw| self.world.wrap_shape(raw))
+        .collect()
+    }
+
+    #[must_use]
+    pub fn joint_count(&self) -> usize {
+        unsafe { ffi::b2Body_GetJointCount(self.raw()) as usize }
+    }
+
+    #[must_use]
+    pub fn joints(&self) -> Vec<JointId> {
+        // SAFETY: Box2D fills the prefix it reports, up to `capacity` IDs.
+        unsafe {
+            collect_ffi_vec(self.joint_count() as i32, |out, capacity| {
+                ffi::b2Body_GetJoints(self.raw(), out, capacity)
+            })
+        }
+        .into_iter()
+        .map(|raw| self.world.wrap_joint(raw))
+        .collect()
+    }
+
+    #[must_use]
+    pub fn contact_capacity(&self) -> usize {
+        unsafe { ffi::b2Body_GetContactCapacity(self.raw()) as usize }
+    }
+
+    #[must_use]
+    pub fn contact_data(&self) -> Vec<ContactData> {
+        // SAFETY: Box2D fills the prefix it reports, up to `capacity` contacts.
+        unsafe {
+            collect_ffi_vec(self.contact_capacity() as i32, |out, capacity| {
+                ffi::b2Body_GetContactData(self.raw(), out, capacity)
+            })
+        }
+        .into_iter()
+        .map(|raw| ContactData::from_raw(self.world, raw))
+        .collect()
+    }
+
+    #[must_use]
+    pub fn user_data<T: 'static>(&self) -> Option<&'w T> {
+        self.world
+            .user_data_store()
+            .get(UserDataKind::Body, self.id.index1(), self.id.generation())
+    }
 }
 
 impl BodyMut<'_> {
-    body_getters!();
-
     #[must_use]
     pub fn as_ref(&self) -> BodyRef<'_> {
         BodyRef {
             world: self.world,
             id: self.id,
         }
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> BodyId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn world(&self) -> &World {
+        self.as_ref().world()
+    }
+
+    fn raw(&self) -> ffi::b2BodyId {
+        self.id.into_raw()
+    }
+
+    #[must_use]
+    pub fn body_type(&self) -> BodyType {
+        self.as_ref().body_type()
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.as_ref().name()
+    }
+
+    #[must_use]
+    pub fn position(&self) -> Position {
+        self.as_ref().position()
+    }
+
+    #[must_use]
+    pub fn rotation(&self) -> Rot {
+        self.as_ref().rotation()
+    }
+
+    #[must_use]
+    pub fn transform(&self) -> WorldTransform {
+        self.as_ref().transform()
+    }
+
+    #[must_use]
+    pub fn local_point(&self, point: impl Into<Position>) -> Vec2 {
+        self.as_ref().local_point(point)
+    }
+
+    #[must_use]
+    pub fn world_point(&self, point: impl Into<Vec2>) -> Position {
+        self.as_ref().world_point(point)
+    }
+
+    #[must_use]
+    pub fn local_vector(&self, vector: impl Into<Vec2>) -> Vec2 {
+        self.as_ref().local_vector(vector)
+    }
+
+    #[must_use]
+    pub fn world_vector(&self, vector: impl Into<Vec2>) -> Vec2 {
+        self.as_ref().world_vector(vector)
+    }
+
+    #[must_use]
+    pub fn linear_velocity(&self) -> Vec2 {
+        self.as_ref().linear_velocity()
+    }
+
+    #[must_use]
+    pub fn angular_velocity(&self) -> f32 {
+        self.as_ref().angular_velocity()
+    }
+
+    #[must_use]
+    pub fn local_point_velocity(&self, point: impl Into<Vec2>) -> Vec2 {
+        self.as_ref().local_point_velocity(point)
+    }
+
+    #[must_use]
+    pub fn world_point_velocity(&self, point: impl Into<Position>) -> Vec2 {
+        self.as_ref().world_point_velocity(point)
+    }
+
+    #[must_use]
+    pub fn mass(&self) -> f32 {
+        self.as_ref().mass()
+    }
+
+    #[must_use]
+    pub fn rotational_inertia(&self) -> f32 {
+        self.as_ref().rotational_inertia()
+    }
+
+    #[must_use]
+    pub fn local_center_of_mass(&self) -> Vec2 {
+        self.as_ref().local_center_of_mass()
+    }
+
+    #[must_use]
+    pub fn world_center_of_mass(&self) -> Position {
+        self.as_ref().world_center_of_mass()
+    }
+
+    #[must_use]
+    pub fn mass_data(&self) -> MassData {
+        self.as_ref().mass_data()
+    }
+
+    #[must_use]
+    pub fn linear_damping(&self) -> f32 {
+        self.as_ref().linear_damping()
+    }
+
+    #[must_use]
+    pub fn angular_damping(&self) -> f32 {
+        self.as_ref().angular_damping()
+    }
+
+    #[must_use]
+    pub fn gravity_scale(&self) -> f32 {
+        self.as_ref().gravity_scale()
+    }
+
+    #[must_use]
+    pub fn is_awake(&self) -> bool {
+        self.as_ref().is_awake()
+    }
+
+    #[must_use]
+    pub fn is_sleeping_enabled(&self) -> bool {
+        self.as_ref().is_sleeping_enabled()
+    }
+
+    #[must_use]
+    pub fn sleep_threshold(&self) -> f32 {
+        self.as_ref().sleep_threshold()
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.as_ref().is_enabled()
+    }
+
+    #[must_use]
+    pub fn is_fixed_rotation(&self) -> bool {
+        self.as_ref().is_fixed_rotation()
+    }
+
+    #[must_use]
+    pub fn is_bullet(&self) -> bool {
+        self.as_ref().is_bullet()
+    }
+
+    #[must_use]
+    pub fn is_contact_recycling_enabled(&self) -> bool {
+        self.as_ref().is_contact_recycling_enabled()
+    }
+
+    #[must_use]
+    pub fn safety_factor(&self) -> f32 {
+        self.as_ref().safety_factor()
+    }
+
+    #[must_use]
+    pub fn min_extent(&self) -> f32 {
+        self.as_ref().min_extent()
+    }
+
+    #[must_use]
+    pub fn max_extent(&self) -> f32 {
+        self.as_ref().max_extent()
+    }
+
+    #[must_use]
+    pub fn max_extent_from_origin(&self) -> f32 {
+        self.as_ref().max_extent_from_origin()
+    }
+
+    #[must_use]
+    pub fn compute_bounds(&self) -> Aabb {
+        self.as_ref().compute_bounds()
+    }
+
+    #[must_use]
+    pub fn shape_count(&self) -> usize {
+        self.as_ref().shape_count()
+    }
+
+    #[must_use]
+    pub fn shapes(&self) -> Vec<ShapeId> {
+        self.as_ref().shapes()
+    }
+
+    #[must_use]
+    pub fn joint_count(&self) -> usize {
+        self.as_ref().joint_count()
+    }
+
+    #[must_use]
+    pub fn joints(&self) -> Vec<JointId> {
+        self.as_ref().joints()
+    }
+
+    #[must_use]
+    pub fn contact_capacity(&self) -> usize {
+        self.as_ref().contact_capacity()
+    }
+
+    #[must_use]
+    pub fn contact_data(&self) -> Vec<ContactData> {
+        self.as_ref().contact_data()
+    }
+
+    #[must_use]
+    pub fn user_data<T: 'static>(&self) -> Option<&T> {
+        self.as_ref().user_data()
     }
 
     pub fn set_type(&mut self, body_type: BodyType) {
@@ -367,9 +607,18 @@ impl BodyMut<'_> {
         Ok(())
     }
 
+    /// Move the body. A transform that would exceed the broad-phase bounds is ignored.
     pub fn set_transform(&mut self, position: impl Into<Position>, rotation: Rot) {
         let position = position.into();
-        if position.is_finite() && rotation.is_valid() {
+        let transform = WorldTransform::new(position, rotation);
+        if valid_body_transform(transform)
+            && self.shapes().into_iter().all(|id| {
+                self.world
+                    .shape(id)
+                    .expect("attached shape is live")
+                    .valid_bounds_at(transform)
+            })
+        {
             unsafe { ffi::b2Body_SetTransform(self.raw(), position.into(), rotation.into()) };
         }
     }
@@ -523,11 +772,21 @@ impl BodyMut<'_> {
     }
 
     pub fn enable(&mut self) {
-        unsafe { ffi::b2Body_Enable(self.raw()) };
+        self.set_enabled(true);
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        unsafe {
+            if enabled {
+                ffi::b2Body_Enable(self.raw())
+            } else {
+                ffi::b2Body_Disable(self.raw())
+            }
+        };
     }
 
     pub fn disable(&mut self) {
-        unsafe { ffi::b2Body_Disable(self.raw()) };
+        self.set_enabled(false);
     }
 
     pub fn set_fixed_rotation(&mut self, flag: bool) {
@@ -599,7 +858,8 @@ impl BodyMut<'_> {
                 id.generation(),
             );
         }
-        for id in self.joints() {
+        let joints = self.joints();
+        for &id in &joints {
             self.world.user_data_store_mut().remove(
                 UserDataKind::Joint,
                 id.index1(),
@@ -607,6 +867,9 @@ impl BodyMut<'_> {
             );
         }
         unsafe { ffi::b2DestroyBody(self.raw()) };
+        self.world
+            .joints_without_draw_extras
+            .retain(|id| !joints.contains(id));
     }
 }
 
@@ -615,7 +878,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::shapes::{Circle, ShapeDef};
+    use crate::{Circle, DistanceJointDef, JointBase, ShapeDef};
 
     #[test]
     fn target_transform_rejects_unrepresentable_velocities() {
@@ -642,22 +905,18 @@ mod tests {
             .create_circle_shape(bob, ShapeDef::default(), Circle::unit(0.5))
             .unwrap();
 
-        let mut def = unsafe { ffi::b2DefaultDistanceJointDef() };
-        def.base.bodyIdA = anchor.into_raw();
-        def.base.bodyIdB = bob.into_raw();
-        def.base.forceThreshold = 0.0;
-        def.length = 2.0;
-        let joint = world.wrap_joint(unsafe { ffi::b2CreateDistanceJoint(world.raw(), &def) });
+        let def = DistanceJointDef::new(JointBase::new(anchor, bob))
+            .force_threshold(0.0)
+            .rest_length(2.0);
+        let joint = world.create_distance_joint(def).unwrap();
         assert_eq!(world.body(bob).unwrap().joint_count(), 1);
         assert_eq!(world.body(anchor).unwrap().joints(), [joint]);
 
         let attached = Arc::new(());
-        world.user_data_store_mut().set(
-            UserDataKind::Joint,
-            joint.index1(),
-            joint.generation(),
-            Arc::clone(&attached),
-        );
+        world
+            .joint_mut(joint)
+            .unwrap()
+            .set_user_data(Arc::clone(&attached));
         world.step(1.0 / 60.0, 4);
         let events = world.joint_events();
         assert_eq!(events.len(), 1);

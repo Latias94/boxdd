@@ -190,8 +190,13 @@ impl World {
     /// Copy a live contact's data. It may currently have no touching points.
     #[must_use]
     pub fn contact_data(&self, id: ContactId) -> Option<ContactData> {
-        let raw = self.check_contact(id).ok()?;
-        Some(ContactData::from_raw(self, unsafe {
+        self.try_contact_data(id).ok()
+    }
+
+    /// Copy a contact's data, returning an error for a foreign or stale ID.
+    pub fn try_contact_data(&self, id: ContactId) -> crate::Result<ContactData> {
+        let raw = self.check_contact(id)?;
+        Ok(ContactData::from_raw(self, unsafe {
             ffi::b2Contact_GetData(raw)
         }))
     }

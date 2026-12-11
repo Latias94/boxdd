@@ -1,15 +1,11 @@
-use std::sync::OnceLock;
-
 use boxdd_sys::ffi;
 
 use crate::core::global::ensure_runtime_initialized;
-use crate::id::WorldToken;
 use crate::math::is_non_negative;
+use crate::tuning::{is_valid_damping_ratio, is_valid_hertz};
 use crate::{BodyId, ConstraintTuning, Error, Position, Result, Rot, Transform, Vec2, World};
 
 /// Common joint configuration. Frames are relative to each body's origin.
-///
-/// The default has unassigned body IDs. Use [`JointBase::new`] to specify the bodies.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct JointBase {
     pub body_a: BodyId,
@@ -26,13 +22,6 @@ pub struct JointBase {
     pub collide_connected: bool,
 }
 
-impl Default for JointBase {
-    fn default() -> Self {
-        ensure_runtime_initialized();
-        Self::from_native_default(unsafe { ffi::b2DefaultFilterJointDef() }.base)
-    }
-}
-
 impl JointBase {
     /// Attach two bodies using identity local frames and Box2D's default tuning.
     #[must_use]
@@ -43,6 +32,23 @@ impl JointBase {
             body_a,
             body_b,
         )
+    }
+
+    #[must_use]
+    pub const fn body_a(mut self, body: BodyId) -> Self {
+        self.body_a = body;
+        self
+    }
+
+    #[must_use]
+    pub const fn body_b(mut self, body: BodyId) -> Self {
+        self.body_b = body;
+        self
+    }
+
+    #[must_use]
+    pub const fn bodies(self, body_a: BodyId, body_b: BodyId) -> Self {
+        self.body_a(body_a).body_b(body_b)
     }
 
     /// Place both frames at a shared world point with their axes aligned to the world axes.
@@ -192,37 +198,19 @@ impl JointBase {
         }
     }
 
-    pub(super) fn from_native_default(raw: ffi::b2JointDef) -> Self {
-        static UNASSIGNED: OnceLock<WorldToken> = OnceLock::new();
-        let world = *UNASSIGNED.get_or_init(WorldToken::next);
-        Self::from_native(
-            raw,
-            BodyId::from_raw(raw.bodyIdA, world),
-            BodyId::from_raw(raw.bodyIdB, world),
-        )
-    }
-
     pub(super) fn to_raw(self, world: &World, operation: &'static str) -> Result<ffi::b2JointDef> {
         let (body_a, body_b) = check_bodies(world, self.body_a, self.body_b, operation)?;
-        let local_frame_a = self.local_frame_a.into();
-        let local_frame_b = self.local_frame_b.into();
-        if !unsafe {
-            ffi::b2IsValidTransform(local_frame_a) && ffi::b2IsValidTransform(local_frame_b)
-        } {
+        if !self.local_frame_a.is_valid() || !self.local_frame_b.is_valid() {
             return Err(Error::invalid_argument(
                 operation,
                 "expected valid joint frames",
             ));
         }
-        if ![
-            self.force_threshold,
-            self.torque_threshold,
-            self.constraint_hertz,
-            self.constraint_damping_ratio,
-        ]
-        .into_iter()
-        .all(is_non_negative)
-            || !self.draw_scale.is_finite()
+        if !is_non_negative(self.force_threshold)
+            || !is_non_negative(self.torque_threshold)
+            || !is_valid_hertz(self.constraint_hertz)
+            || !is_valid_damping_ratio(self.constraint_damping_ratio)
+            || !is_non_negative(self.draw_scale)
         {
             return Err(Error::invalid_argument(
                 operation,
@@ -233,8 +221,8 @@ impl JointBase {
             userData: core::ptr::null_mut(),
             bodyIdA: body_a,
             bodyIdB: body_b,
-            localFrameA: local_frame_a,
-            localFrameB: local_frame_b,
+            localFrameA: self.local_frame_a.into(),
+            localFrameB: self.local_frame_b.into(),
             forceThreshold: self.force_threshold,
             torqueThreshold: self.torque_threshold,
             constraintHertz: self.constraint_hertz,

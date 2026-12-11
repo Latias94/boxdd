@@ -38,23 +38,45 @@ impl Circle {
     #[inline]
     #[must_use]
     pub fn test_point(&self, local_point: impl Into<Vec2>) -> bool {
+        let local_point = local_point.into();
+        assert!(
+            self.is_valid() && local_point.is_finite(),
+            "invalid circle or point"
+        );
         let raw = ffi::b2Circle::from(*self);
-        unsafe { ffi::b2PointInCircle(&raw, local_point.into().into()) }
+        unsafe { ffi::b2PointInCircle(&raw, local_point.into()) }
     }
 
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        assert!(
+            self.is_valid() && transform.is_valid(),
+            "invalid circle or transform"
+        );
         ensure_runtime_initialized();
         let raw = ffi::b2Circle::from(*self);
         Aabb::from(unsafe { ffi::b2ComputeCircleBounds(&raw, transform.into()) })
     }
 
-    #[inline]
+    /// Compute mass properties. Panics if the input or derived properties are invalid.
     #[must_use]
     pub fn compute_mass(&self, density: f32) -> MassData {
-        let raw = ffi::b2Circle::from(*self);
-        MassData::from(unsafe { ffi::b2ComputeCircleMass(&raw, density) })
+        self.try_mass(density)
+            .expect("invalid circle mass properties")
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.center.is_finite() && is_non_negative(self.radius)
+    }
+
+    pub(super) fn try_mass(self, density: f32) -> Option<MassData> {
+        if !self.is_valid() || !is_non_negative(density) {
+            return None;
+        }
+        let raw = ffi::b2Circle::from(self);
+        let mass = MassData::from(unsafe { ffi::b2ComputeCircleMass(&raw, density) });
+        mass.is_valid().then_some(mass)
     }
 }
 
@@ -101,23 +123,45 @@ impl Capsule {
     #[inline]
     #[must_use]
     pub fn test_point(&self, local_point: impl Into<Vec2>) -> bool {
+        let local_point = local_point.into();
+        assert!(
+            self.is_valid() && local_point.is_finite(),
+            "invalid capsule or point"
+        );
         let raw = ffi::b2Capsule::from(*self);
-        unsafe { ffi::b2PointInCapsule(&raw, local_point.into().into()) }
+        unsafe { ffi::b2PointInCapsule(&raw, local_point.into()) }
     }
 
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        assert!(
+            self.is_valid() && transform.is_valid(),
+            "invalid capsule or transform"
+        );
         ensure_runtime_initialized();
         let raw = ffi::b2Capsule::from(*self);
         Aabb::from(unsafe { ffi::b2ComputeCapsuleBounds(&raw, transform.into()) })
     }
 
-    #[inline]
+    /// Compute mass properties. Panics if the input or derived properties are invalid.
     #[must_use]
     pub fn compute_mass(&self, density: f32) -> MassData {
-        let raw = ffi::b2Capsule::from(*self);
-        MassData::from(unsafe { ffi::b2ComputeCapsuleMass(&raw, density) })
+        self.try_mass(density)
+            .expect("invalid capsule mass properties")
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.center1.is_finite() && self.center2.is_finite() && is_non_negative(self.radius)
+    }
+
+    pub(super) fn try_mass(self, density: f32) -> Option<MassData> {
+        if !self.is_valid() || !is_non_negative(density) {
+            return None;
+        }
+        let raw = ffi::b2Capsule::from(self);
+        let mass = MassData::from(unsafe { ffi::b2ComputeCapsuleMass(&raw, density) });
+        mass.is_valid().then_some(mass)
     }
 }
 
@@ -164,9 +208,17 @@ impl Segment {
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        assert!(
+            self.is_valid() && transform.is_valid(),
+            "invalid segment or transform"
+        );
         ensure_runtime_initialized();
         let raw = ffi::b2Segment::from(*self);
         Aabb::from(unsafe { ffi::b2ComputeSegmentBounds(&raw, transform.into()) })
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        self.point1.is_finite() && self.point2.is_finite()
     }
 }
 
@@ -316,14 +368,24 @@ impl Polygon {
     #[inline]
     #[must_use]
     pub fn box_(half_width: f32, half_height: f32) -> Self {
-        Self::rounded_box(half_width, half_height, 0.0)
+        Self::try_box(half_width, half_height).expect("invalid box geometry")
+    }
+
+    /// Try to construct an axis-aligned box from its half-extents.
+    pub fn try_box(half_width: f32, half_height: f32) -> Result<Self> {
+        Self::try_rounded_box(half_width, half_height, 0.0)
     }
 
     /// Square centered at the local origin with half-extent `half_extent`.
     #[inline]
     #[must_use]
     pub fn square(half_extent: f32) -> Self {
-        Self::box_(half_extent, half_extent)
+        Self::try_square(half_extent).expect("invalid square geometry")
+    }
+
+    /// Try to construct a square from its half-extent.
+    pub fn try_square(half_extent: f32) -> Result<Self> {
+        Self::try_box(half_extent, half_extent)
     }
 
     /// Rounded box centered at the local origin.
@@ -333,17 +395,17 @@ impl Polygon {
     #[inline]
     #[must_use]
     pub fn rounded_box(half_width: f32, half_height: f32, radius: f32) -> Self {
+        Self::try_rounded_box(half_width, half_height, radius)
+            .expect("invalid rounded box geometry")
+    }
+
+    /// Try to construct a rounded box from its half-extents and radius.
+    pub fn try_rounded_box(half_width: f32, half_height: f32, radius: f32) -> Result<Self> {
+        const OPERATION: &str = "Polygon::try_rounded_box";
+        check_box_dimensions(half_width, half_height, radius, OPERATION)?;
         ensure_native_hooks_initialized();
-        assert!(
-            half_width.is_finite()
-                && half_width > 0.0
-                && half_height.is_finite()
-                && half_height > 0.0
-                && is_non_negative(radius),
-            "Polygon::rounded_box requires positive finite half-extents and non-negative radius"
-        );
         let raw = unsafe { ffi::b2MakeRoundedBox(half_width, half_height, radius) };
-        Self::checked(raw, "Polygon::rounded_box").expect("invalid box geometry")
+        Self::checked(raw, OPERATION)
     }
 
     /// Box offset by `(center, rotation)`.
@@ -355,7 +417,18 @@ impl Polygon {
         center: impl Into<Vec2>,
         rotation: Rot,
     ) -> Self {
-        Self::offset_rounded_box(half_width, half_height, center, rotation, 0.0)
+        Self::try_offset_box(half_width, half_height, center, rotation)
+            .expect("invalid offset box geometry")
+    }
+
+    /// Try to construct a box at the given local center and rotation.
+    pub fn try_offset_box(
+        half_width: f32,
+        half_height: f32,
+        center: impl Into<Vec2>,
+        rotation: Rot,
+    ) -> Result<Self> {
+        Self::try_offset_rounded_box(half_width, half_height, center, rotation, 0.0)
     }
 
     /// Rounded box offset by `(center, rotation)`.
@@ -371,18 +444,28 @@ impl Polygon {
         rotation: Rot,
         radius: f32,
     ) -> Self {
-        ensure_native_hooks_initialized();
+        Self::try_offset_rounded_box(half_width, half_height, center, rotation, radius)
+            .expect("invalid offset rounded box geometry")
+    }
+
+    /// Try to construct a rounded box at the given local center and rotation.
+    pub fn try_offset_rounded_box(
+        half_width: f32,
+        half_height: f32,
+        center: impl Into<Vec2>,
+        rotation: Rot,
+        radius: f32,
+    ) -> Result<Self> {
+        const OPERATION: &str = "Polygon::try_offset_rounded_box";
+        check_box_dimensions(half_width, half_height, radius, OPERATION)?;
         let center = center.into();
-        assert!(
-            half_width.is_finite()
-                && half_width > 0.0
-                && half_height.is_finite()
-                && half_height > 0.0
-                && center.is_finite()
-                && rotation.is_finite()
-                && is_non_negative(radius),
-            "Polygon::offset_rounded_box requires valid dimensions"
-        );
+        if !center.is_finite() || !rotation.is_finite() {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid box center or rotation",
+            ));
+        }
+        ensure_native_hooks_initialized();
         let raw = unsafe {
             ffi::b2MakeOffsetRoundedBox(
                 half_width,
@@ -392,7 +475,7 @@ impl Polygon {
                 radius,
             )
         };
-        Self::checked(raw, "Polygon::offset_rounded_box").expect("invalid offset box geometry")
+        Self::checked(raw, OPERATION)
     }
 
     /// Build a convex polygon directly from a validated [`Hull`] with optional rounding `radius`.
@@ -454,13 +537,22 @@ impl Polygon {
     #[inline]
     #[must_use]
     pub fn transformed(&self, transform: Transform) -> Self {
-        assert!(
-            transform.p.is_finite() && transform.q.is_finite(),
-            "invalid polygon transform"
-        );
+        self.try_transformed(transform)
+            .expect("invalid transformed polygon geometry")
+    }
+
+    /// Try to transform this polygon, rejecting collapsed edges or invalid geometry.
+    pub fn try_transformed(&self, transform: Transform) -> Result<Self> {
+        const OPERATION: &str = "Polygon::try_transformed";
+        if !transform.p.is_finite() || !transform.q.is_finite() {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid polygon transform",
+            ));
+        }
         let transform = Transform::new(transform.p, transform.q.normalize());
         let raw = unsafe { ffi::b2TransformPolygon(transform.into(), &self.raw) };
-        Self::checked(raw, "Polygon::transformed").expect("invalid transformed polygon geometry")
+        Self::checked(raw, OPERATION)
     }
 
     #[inline]
@@ -498,22 +590,63 @@ impl Polygon {
     #[inline]
     #[must_use]
     pub fn test_point(&self, local_point: impl Into<Vec2>) -> bool {
+        let local_point = local_point.into();
+        assert!(local_point.is_finite(), "invalid polygon test point");
         ensure_native_hooks_initialized();
-        unsafe { ffi::b2PointInPolygon(&self.raw, local_point.into().into()) }
+        unsafe { ffi::b2PointInPolygon(&self.raw, local_point.into()) }
     }
 
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        assert!(transform.is_valid(), "invalid polygon transform");
         ensure_runtime_initialized();
         Aabb::from(unsafe { ffi::b2ComputePolygonBounds(&self.raw, transform.into()) })
     }
 
-    #[inline]
+    /// Compute mass properties. Panics if the input or derived properties are invalid.
     #[must_use]
     pub fn compute_mass(&self, density: f32) -> MassData {
-        ensure_native_hooks_initialized();
-        MassData::from(unsafe { ffi::b2ComputePolygonMass(&self.raw, density) })
+        self.try_mass(density)
+            .expect("invalid polygon mass properties")
+    }
+
+    /// Mirror Box2D's f32 triangle fan so derived inertia can be checked before the native assertion.
+    pub(super) fn try_mass(&self, density: f32) -> Option<MassData> {
+        if !is_non_negative(density) || !self.is_valid() {
+            return None;
+        }
+        let expanded;
+        let vertices = if self.radius() > 0.0 {
+            expanded = self.expanded_vertices();
+            &expanded[..self.vertex_count()]
+        } else {
+            self.vertices()
+        };
+        let origin = vertices[0];
+        let mut area = 0.0;
+        let mut center = Vec2::ZERO;
+        let mut inertia = 0.0;
+        const ONE_THIRD: f32 = 1.0 / 3.0;
+        for pair in vertices[1..].windows(2) {
+            let first = pair[0] - origin;
+            let second = pair[1] - origin;
+            let cross = first.cross(second);
+            let triangle_area = 0.5 * cross;
+            area += triangle_area;
+            center += (first + second) * (triangle_area * ONE_THIRD);
+            let integral_x = first.x * first.x + second.x * first.x + second.x * second.x;
+            let integral_y = first.y * first.y + second.y * first.y + second.y * second.y;
+            inertia += (0.25 * ONE_THIRD * cross) * (integral_x + integral_y);
+        }
+        center *= area.recip();
+        let mass = density * area;
+        let mass_data = MassData::new(
+            mass,
+            origin + center,
+            density * inertia - mass * center.length_squared(),
+        );
+        mass_data.is_valid().then_some(mass_data)
     }
 
     fn checked(raw: ffi::b2Polygon, operation: &'static str) -> Result<Self> {
@@ -527,21 +660,18 @@ impl Polygon {
         Ok(polygon)
     }
 
-    pub(super) fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         (3..=MAX_POLYGON_VERTICES).contains(&self.vertex_count())
             && is_non_negative(self.radius())
             && self.centroid().is_finite()
             && self.normals().iter().all(|normal| normal.is_finite())
             && valid_polygon_edges_and_area(self.vertices())
-            && self.valid_rounded_geometry()
+            && (self.radius() == 0.0
+                || valid_polygon_edges_and_area(&self.expanded_vertices()[..self.vertex_count()]))
     }
 
-    fn valid_rounded_geometry(&self) -> bool {
-        if self.radius() == 0.0 {
-            return true;
-        }
-
-        // Box2D approximates rounded mass by expanding vertices along their normal bisectors.
+    /// Box2D approximates rounded mass by expanding vertices along the normal bisectors.
+    fn expanded_vertices(&self) -> [Vec2; MAX_POLYGON_VERTICES] {
         let offset = 1.412 * self.radius();
         let vertices = self.vertices();
         let normals = self.normals();
@@ -558,7 +688,7 @@ impl Polygon {
             *output = vertex + unit * offset;
             previous = normal;
         }
-        valid_polygon_edges_and_area(&expanded[..vertices.len()])
+        expanded
     }
 
     #[inline]
@@ -569,6 +699,27 @@ impl Polygon {
     #[inline]
     pub(crate) const fn as_raw(&self) -> &ffi::b2Polygon {
         &self.raw
+    }
+}
+
+fn check_box_dimensions(
+    width: f32,
+    height: f32,
+    radius: f32,
+    operation: &'static str,
+) -> Result<()> {
+    if width.is_finite()
+        && width > 0.0
+        && height.is_finite()
+        && height > 0.0
+        && is_non_negative(radius)
+    {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(
+            operation,
+            "invalid box half-extents or radius",
+        ))
     }
 }
 

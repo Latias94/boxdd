@@ -11,16 +11,16 @@ use std::sync::Mutex;
 use crate::error::{Error, Result};
 
 thread_local! {
-    static CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static LOCKED_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-/// RAII guard tracking active Box2D callback depth on the current thread.
+/// Tracks callbacks that can run while Box2D holds a world or world-slot lock.
 pub(crate) struct CallbackGuard;
 
 impl CallbackGuard {
     #[inline]
     pub(crate) fn enter() -> Self {
-        CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        LOCKED_CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
         Self
     }
 }
@@ -28,14 +28,14 @@ impl CallbackGuard {
 impl Drop for CallbackGuard {
     #[inline]
     fn drop(&mut self) {
-        CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        LOCKED_CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
-/// Returns `true` if the current thread is executing inside a Box2D C→Rust callback.
+/// Returns `true` inside a Box2D callback that may hold a native lock.
 #[inline]
 pub(crate) fn is_in_callback() -> bool {
-    CALLBACK_DEPTH.with(|depth| depth.get() > 0)
+    LOCKED_CALLBACK_DEPTH.with(|depth| depth.get() > 0)
 }
 
 /// Return [`Error::InCallback`] if invoked recursively from a Box2D callback.
@@ -69,7 +69,6 @@ impl SyncPanicSlot {
         if self.payload.is_some() {
             return fallback;
         }
-        let _guard = CallbackGuard::enter();
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(value) => value,
             Err(err) => {

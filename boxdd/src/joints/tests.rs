@@ -3,7 +3,8 @@ use std::sync::Arc;
 use boxdd_sys::ffi;
 
 use crate::{
-    BodyId, ConstraintTuning, Error, JointId, Position, Rot, Transform, Vec2, World, WorldDef,
+    BodyDef, BodyId, ConstraintTuning, Error, JointId, Polygon, Position, Rot, ShapeDef, Transform,
+    Vec2, World, WorldDef,
 };
 
 use super::*;
@@ -16,17 +17,16 @@ fn box_body(
     position: impl Into<Position>,
     rotation: Rot,
 ) -> BodyId {
-    unsafe {
-        let mut def = ffi::b2DefaultBodyDef();
-        def.type_ = body_type;
-        def.position = position.into().into();
-        def.rotation = rotation.into();
-        let body = ffi::b2CreateBody(world.raw(), &def);
-        let shape = ffi::b2DefaultShapeDef();
-        let polygon = ffi::b2MakeBox(0.5, 0.5);
-        ffi::b2CreatePolygonShape(body, &shape, &polygon);
-        world.wrap_body(body)
-    }
+    let body = world.create_body(
+        BodyDef::default()
+            .body_type(body_type.into())
+            .position(position)
+            .rotation(rotation),
+    );
+    world
+        .create_polygon_shape(body, ShapeDef::default(), Polygon::square(0.5))
+        .unwrap();
+    body
 }
 
 fn body_pair(world: &mut World) -> (BodyId, BodyId) {
@@ -379,10 +379,11 @@ fn all_typed_conversions_check_the_joint_kind() {
 }
 
 #[test]
-fn defaults_use_box2d_tuning_and_allow_assigning_bodies() {
+fn constructors_use_box2d_defaults_and_require_bodies() {
     let mut world = zero_gravity();
     let (body_a, body_b) = body_pair(&mut world);
-    let def = DistanceJointDef::default();
+    let base = JointBase::new(body_b, body_a).bodies(body_a, body_b);
+    let def = DistanceJointDef::new(base);
     let raw = unsafe { ffi::b2DefaultDistanceJointDef() };
     assert_eq!(def.base.local_frame_a, Transform::IDENTITY);
     assert_eq!(def.base.local_frame_b, Transform::IDENTITY);
@@ -399,26 +400,17 @@ fn defaults_use_box2d_tuning_and_allow_assigning_bodies() {
     assert_eq!(def.max_length, raw.maxLength);
     assert_eq!(def.lower_spring_force, raw.lowerSpringForce);
     assert_eq!(def.upper_spring_force, raw.upperSpringForce);
-    assert!(world.create_distance_joint(def).is_err());
-
-    let base = JointBase {
-        body_a,
-        body_b,
-        ..def.base
-    };
-    let id = world
-        .create_distance_joint(DistanceJointDef { base, ..def })
-        .unwrap();
+    let id = world.create_distance_joint(def).unwrap();
     check_frames(&world, id, base);
     assert!(world.destroy_joint(id));
 
-    let wheel = WheelJointDef::default();
+    let wheel = WheelJointDef::new(base);
     let raw_wheel = unsafe { ffi::b2DefaultWheelJointDef() };
     assert_eq!(wheel.enable_spring, raw_wheel.enableSpring);
     assert_eq!(wheel.spring_hertz, raw_wheel.hertz);
     assert_eq!(wheel.spring_damping_ratio, raw_wheel.dampingRatio);
     assert_eq!(
-        RevoluteJointDef::default().max_spring_torque,
+        RevoluteJointDef::new(base).max_spring_torque,
         unsafe { ffi::b2DefaultRevoluteJointDef() }.maxSpringTorque,
     );
 }
@@ -453,4 +445,91 @@ fn invalid_parameters_are_rejected_before_native_assertions() {
     assert_eq!(joint.linear_hertz(), 0.0);
     assert_eq!(joint.force_threshold(), base.force_threshold);
     joint.destroy();
+}
+
+#[test]
+fn rejected_spring_and_motor_parameters_leave_live_joints_unchanged() {
+    let mut world = zero_gravity();
+    let (body_a, body_b) = body_pair(&mut world);
+    let base = JointBase::new(body_a, body_b);
+    for invalid in [-1.0, f32::MAX, f32::INFINITY, f32::NAN] {
+        assert!(
+            world
+                .create_distance_joint(DistanceJointDef::new(base).spring_hertz(invalid))
+                .is_err()
+        );
+        assert!(
+            world
+                .create_wheel_joint(WheelJointDef::new(base).spring_damping_ratio(invalid))
+                .is_err()
+        );
+        assert!(
+            world
+                .create_filter_joint(
+                    FilterJointDef::new(base)
+                        .constraint_tuning(ConstraintTuning::new(invalid, 1.0))
+                )
+                .is_err()
+        );
+    }
+    for invalid in [-1.0, f32::INFINITY, f32::NAN] {
+        assert!(
+            world
+                .create_prismatic_joint(PrismaticJointDef::new(base).max_motor_force(invalid))
+                .is_err()
+        );
+        assert!(
+            world
+                .create_revolute_joint(RevoluteJointDef::new(base).max_motor_torque(invalid))
+                .is_err()
+        );
+    }
+    let id = world
+        .create_prismatic_joint(
+            PrismaticJointDef::new(base)
+                .spring_hertz(5.0)
+                .spring_damping_ratio(0.75)
+                .max_motor_force(10.0),
+        )
+        .unwrap();
+    let mut joint = world.prismatic_joint_mut(id).unwrap();
+    joint.set_spring_hertz(f32::MAX);
+    joint.set_spring_damping_ratio(f32::MAX);
+    joint.set_max_motor_force(-1.0);
+    assert_eq!(joint.spring_hertz(), 5.0);
+    assert_eq!(joint.spring_damping_ratio(), 0.75);
+    assert_eq!(joint.max_motor_force(), 10.0);
+    world.step(1.0 / 60.0, 4);
+    assert!(world.body(body_b).unwrap().position().is_finite());
+}
+
+#[test]
+fn destroying_filter_joint_restores_contacts_between_resting_bodies() {
+    let mut world = zero_gravity();
+    let body_a = box_body(
+        &mut world,
+        ffi::b2BodyType_b2_staticBody,
+        Position::ZERO,
+        Rot::IDENTITY,
+    );
+    let body_b = box_body(
+        &mut world,
+        ffi::b2BodyType_b2_dynamicBody,
+        [0.75, 0.0],
+        Rot::IDENTITY,
+    );
+    let filter = world
+        .create_filter_joint(
+            FilterJointDef::new(JointBase::new(body_a, body_b)).collide_connected(false),
+        )
+        .unwrap();
+    for _ in 0..60 {
+        world.step(1.0 / 60.0, 4);
+    }
+    let resting = world.body(body_b).unwrap();
+    assert!(!resting.is_awake());
+    assert!(resting.contact_data().is_empty());
+    assert!(world.destroy_joint(filter));
+    world.step(1.0 / 60.0, 4);
+    assert_eq!(world.body(body_b).unwrap().contact_data().len(), 1);
 }

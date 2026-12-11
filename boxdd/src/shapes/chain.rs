@@ -1,12 +1,12 @@
+use core::fmt;
 use std::borrow::Borrow;
 use std::slice;
 
 use boxdd_sys::ffi;
 
 use super::Polygon;
-use super::runtime::{points_separated, valid_material};
+use super::runtime::{points_separated, valid_material, valid_world_bounds};
 use crate::body::BodyMut;
-use crate::core::callback_guard::check_not_in_callback;
 use crate::core::ffi_vec::collect_ffi_vec;
 use crate::core::global::{ensure_runtime_initialized, linear_slop};
 use crate::core::user_data::UserDataKind;
@@ -120,6 +120,24 @@ pub struct ChainMut<'w> {
     id: ChainId,
 }
 
+impl fmt::Debug for ChainRef<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChainRef")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ChainMut<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChainMut")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
 impl World {
     /// Create a chain on a live body in this world.
     pub fn create_chain(&mut self, body: BodyId, def: impl Borrow<ChainDef>) -> Result<ChainId> {
@@ -212,6 +230,21 @@ impl BodyMut<'_> {
             }
             raw.ghost1 = ghost1.into();
             raw.ghost2 = ghost2.into();
+        }
+
+        let transform = self.transform();
+        let edges = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .take(segment_count);
+        if !edges
+            .into_iter()
+            .all(|(&first, &second)| valid_world_bounds(&[first, second], 0.0, transform))
+        {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "chain bounds exceed the broad-phase range",
+            ));
         }
 
         let points = Vec2::as_ffi_slice(points);
@@ -313,8 +346,7 @@ impl ChainMut<'_> {
         self.as_ref().surface_material(segment_index)
     }
 
-    /// Replace one segment's material. Existing recycled contacts keep their previous mixed
-    /// coefficients until Box2D recomputes the contact manifold.
+    /// Replace one segment's material, invalidating recycled contacts and waking touching bodies.
     pub fn set_surface_material(
         &mut self,
         segment_index: usize,
@@ -333,21 +365,30 @@ impl ChainMut<'_> {
                 "invalid surface material",
             ));
         }
-        unsafe {
-            ffi::b2Chain_SetSurfaceMaterial(
-                self.id.into_raw(),
-                &material.into(),
-                segment_index as i32,
-            )
-        };
+        let segment = self.segments()[segment_index];
+        Self::apply_material(&[segment], material);
         Ok(())
     }
 
-    /// Replace the material of every segment. Existing recycled contacts keep their previous
-    /// mixed coefficients until Box2D recomputes the contact manifold.
-    pub fn set_all_surface_materials(&mut self, material: SurfaceMaterial) {
-        if valid_material(material) {
-            unsafe { ffi::b2Chain_SetAllSurfaceMaterials(self.id.into_raw(), &material.into()) };
+    /// Replace every segment's material, invalidating recycled contacts and waking touching bodies.
+    pub fn set_all_surface_materials(&mut self, material: SurfaceMaterial) -> Result<()> {
+        if !valid_material(material) {
+            return Err(Error::invalid_argument(
+                "ChainMut::set_all_surface_materials",
+                "invalid surface material",
+            ));
+        }
+        Self::apply_material(&self.segments(), material);
+        Ok(())
+    }
+
+    fn apply_material(segments: &[ShapeId], material: SurfaceMaterial) {
+        let raw_material = material.into();
+        for &segment in segments {
+            unsafe { ffi::b2Shape_SetSurfaceMaterial(segment.into_raw(), &raw_material) };
+        }
+        if let Some(first) = segments.first() {
+            unsafe { ffi::b2Body_WakeTouching(ffi::b2Shape_GetBody(first.into_raw())) };
         }
     }
 
@@ -393,7 +434,6 @@ pub struct ChainBuildResult {
 /// for invalid tolerances, polygons, or vertices outside the builder's grid.
 pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> Result<ChainBuildResult> {
     const OPERATION: &str = "compute_chains";
-    check_not_in_callback()?;
     let tolerance = weld_tolerance.max(linear_slop());
     let cell_size = 2.0 * tolerance;
     if !is_non_negative(weld_tolerance) || !(tolerance * tolerance).is_finite() {
@@ -477,7 +517,7 @@ pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> Result<Chain
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BodyDef, Rot};
+    use crate::{BodyDef, Circle, Position, Rot, ShapeDef};
 
     #[test]
     fn two_point_open_chain_and_welded_triangle_create_native_segments() {
@@ -513,5 +553,49 @@ mod tests {
             compute_chains(&[distant], 0.01),
             Err(Error::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn updating_chain_material_wakes_resting_contacts_and_changes_tangent_speed() {
+        for update_all in [false, true] {
+            let mut world = World::default();
+            let ground = world.create_body(BodyDef::static_body());
+            let material = SurfaceMaterial::default().friction(1.0);
+            let chain = world
+                .create_chain(
+                    ground,
+                    ChainDef::new([[10.0, 0.0], [-10.0, 0.0]]).material(material),
+                )
+                .unwrap();
+            let rider = world.create_body(
+                BodyDef::dynamic()
+                    .position(Position::new(0.0, 1.0))
+                    .fixed_rotation(true),
+            );
+            world
+                .create_circle_shape(
+                    rider,
+                    ShapeDef::default().material(material),
+                    Circle::unit(0.5),
+                )
+                .unwrap();
+            for _ in 0..180 {
+                world.step(1.0 / 60.0, 4);
+            }
+            let resting = world.body(rider).unwrap();
+            assert!(!resting.is_awake());
+            assert_eq!(resting.contact_data().len(), 1);
+
+            let mut chain = world.chain_mut(chain).unwrap();
+            let conveyor = material.tangent_speed(3.0);
+            if update_all {
+                chain.set_all_surface_materials(conveyor).unwrap();
+            } else {
+                chain.set_surface_material(0, conveyor).unwrap();
+            }
+            assert!(world.body(rider).unwrap().is_awake());
+            world.step(1.0 / 60.0, 4);
+            assert!(world.body(rider).unwrap().linear_velocity().x.abs() > 0.01);
+        }
     }
 }

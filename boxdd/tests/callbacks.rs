@@ -1,12 +1,12 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use boxdd::body::BodyDef;
 use boxdd::shapes::ShapeDef;
 use boxdd::{
-    BodyId, Circle, Polygon, Position, Rot, ShapeId, SurfaceMaterial, Vec2, World, WorldDef,
+    BodyId, Circle, Error, Polygon, Position, Rot, ShapeId, SurfaceMaterial, Vec2, World, WorldDef,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -95,6 +95,71 @@ fn pre_solve_edits_the_manifold_seen_by_the_solver() {
     world.step(DT, 4);
     assert_eq!(world.shape(ball).unwrap().contact_data().len(), 1);
     assert_eq!(world.contact_events().begin.len(), 1);
+}
+
+#[test]
+fn pre_solve_rejects_nonfinite_edits_and_normalizes_valid_normal_edits() {
+    for edit in [
+        (|manifold| manifold.rolling_impulse = f32::NAN) as fn(&mut boxdd::Manifold),
+        |manifold| manifold.points[0].anchor_a = Vec2::splat(f32::NAN),
+        |manifold| manifold.points[0].anchor_b = Vec2::splat(f32::INFINITY),
+        |manifold| manifold.points[0].separation = f32::NAN,
+        |manifold| manifold.points[0].normal_impulse = f32::INFINITY,
+        |manifold| manifold.points[0].tangent_impulse = f32::NAN,
+        |manifold| manifold.points[0].total_normal_impulse = f32::NAN,
+        |manifold| manifold.points[0].normal_velocity = f32::NAN,
+        |manifold| manifold.points[0].base_separation = f32::NAN,
+        |manifold| manifold.normal = Vec2::ZERO,
+        |manifold| manifold.point_count = 3,
+        |manifold| manifold.normal *= 12.0,
+    ] {
+        let (mut world, _, ball) = contact_scene(
+            WorldDef::default(),
+            ShapeDef::default().enable_pre_solve_events(true),
+        );
+        world.set_pre_solve_callback(move |_, _, manifold| edit(manifold));
+        world.step(DT, 4);
+        let contacts = world.shape(ball).unwrap().contact_data();
+        let manifold = contacts[0].manifold;
+        assert_eq!(manifold.point_count, 1);
+        assert_eq!(manifold.normal, Vec2::Y);
+        assert!(manifold.rolling_impulse.is_finite());
+        let point = manifold.points()[0];
+        assert!(point.anchor_a.is_finite() && point.anchor_b.is_finite());
+        assert!(
+            [
+                point.separation,
+                point.normal_impulse,
+                point.tangent_impulse,
+                point.total_normal_impulse,
+                point.normal_velocity,
+                point.base_separation,
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        );
+    }
+}
+
+#[test]
+fn worker_callbacks_still_reject_world_calls() {
+    let (mut world, _, _) = contact_scene(
+        WorldDef::default(),
+        ShapeDef::default().enable_pre_solve_events(true),
+    );
+    let mut other = World::default();
+    let body = other.create_body(BodyDef::static_body());
+    let other = Mutex::new(other);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    world.set_pre_solve_callback(move |_, _, _| {
+        let world = other.lock().unwrap();
+        assert!(matches!(world.try_body(body), Err(Error::InCallback)));
+        assert!(catch_unwind(AssertUnwindSafe(|| world.gravity())).is_err());
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
+    world.step(DT, 4);
+    assert!(calls.load(Ordering::Relaxed) > 0);
 }
 
 #[test]

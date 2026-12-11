@@ -9,11 +9,11 @@ fn main() -> boxdd::Result<()> {
     // Absolute positions follow WorldScalar. Velocities and other local vectors stay f32.
     let spawn = Point2::<WorldScalar> { x: 3.0, y: 5.0 };
     let mut world = World::new(WorldDef::default().gravity(gravity));
-    let body = world.create_body(
+    let body = world.try_create_body(
         BodyDef::dynamic()
             .position(spawn)
             .linear_velocity(initial_velocity),
-    );
+    )?;
     world.create_circle_shape(body, ShapeDef::default(), Circle::unit(0.5))?;
 
     for _ in 0..30 {

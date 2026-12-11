@@ -4,6 +4,7 @@ joint_definition! {
     /// Restrict translation along either axis of body A's joint frame.
     MotionLockJointDef(b2MotionLockJointDef, b2DefaultMotionLockJointDef);
     create_motion_lock_joint => b2CreateMotionLockJoint;
+    axis;
     {
         lock_linear_x: bool => lockLinearX,
         lock_linear_y: bool => lockLinearY,

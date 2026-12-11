@@ -5,8 +5,6 @@ use boxdd::{
     WorldDef, WorldScalar,
 };
 
-const SLICK_FLOOR: u64 = 1;
-
 fn falling_ball(world: &mut World, offset: WorldScalar, shape: ShapeDef) -> boxdd::Result<ShapeId> {
     let body = world.create_body(
         BodyDef::dynamic()
@@ -18,10 +16,11 @@ fn falling_ball(world: &mut World, offset: WorldScalar, shape: ShapeDef) -> boxd
 
 fn main() -> boxdd::Result<()> {
     let mut world = World::new(WorldDef::default().gravity(Vec2::ZERO));
+    let slick_floor = 1;
     let ground = world.create_body(BodyDef::static_body());
     world.create_polygon_shape(
         ground,
-        ShapeDef::default().material(SurfaceMaterial::default().user_material_id(SLICK_FLOOR)),
+        ShapeDef::default().material(SurfaceMaterial::default().user_material_id(slick_floor)),
         Polygon::box_(4.0, 0.25),
     )?;
     let filtered = falling_ball(
@@ -68,8 +67,8 @@ fn main() -> boxdd::Result<()> {
         // Returning false from PreContinuous skips the fast ball's time-of-impact response.
         ![shape_a, shape_b].contains(&fast_shape)
     });
-    world.set_friction_callback(|friction_a, id_a, friction_b, id_b| {
-        if [id_a, id_b].contains(&SLICK_FLOOR) {
+    world.set_friction_callback(move |friction_a, id_a, friction_b, id_b| {
+        if [id_a, id_b].contains(&slick_floor) {
             0.0
         } else {
             (friction_a * friction_b).sqrt()
@@ -84,10 +83,10 @@ fn main() -> boxdd::Result<()> {
         .contact_data()
         .len();
     let ghost_contacts = world.shape(ghost).expect("ghost ball").contact_data().len();
-    let solid = world.shape(solid).expect("solid ball").body_id();
     let bounce = world
-        .body(solid)
-        .expect("solid ball body")
+        .shape(solid)
+        .expect("solid ball")
+        .body()
         .linear_velocity();
     let fast_x = world.body(fast_ball).expect("fast ball").position().x;
     assert_eq!((filtered_contacts, ghost_contacts), (0, 0));
