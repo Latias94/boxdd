@@ -329,7 +329,14 @@ fn chain_native_segment_order_and_ownership() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert!(segments.iter().all(|&id| world.shape(id).is_none()));
     assert!(matches!(
-        world.create_chain(body, ChainDef::new(points[..3].iter().copied())),
+        world.create_chain(body, ChainDef::new(points[..1].iter().copied())),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        world.create_chain(
+            body,
+            ChainDef::new(points[..2].iter().copied()).is_loop(true)
+        ),
         Err(Error::InvalidArgument { .. })
     ));
     assert!(matches!(
@@ -355,7 +362,7 @@ fn chain_native_segment_order_and_ownership() {
 fn chain_builder_welds_adjacent_polygons() {
     let left = Polygon::square(0.5);
     let right = Polygon::offset_box(0.5, 0.5, [1.0, 0.0], Rot::IDENTITY);
-    let result = compute_chains(&[left, right], 0.01);
+    let result = compute_chains(&[left, right], 0.01).unwrap();
     assert_eq!(result.status, ChainStatus::Success);
     assert_eq!(result.chains.len(), 1);
     let points = &result.chains[0].points;
@@ -363,10 +370,13 @@ fn chain_builder_welds_adjacent_polygons() {
     for point in [[-0.5, -0.5], [1.5, -0.5], [1.5, 0.5], [-0.5, 0.5]] {
         assert!(points.contains(&point.into()));
     }
-    assert_eq!(compute_chains(&[], 0.01).status, ChainStatus::Success);
-    assert!(compute_chains(&[], 0.01).chains.is_empty());
     assert_eq!(
-        compute_chains(&[left, left], 0.01).status,
+        compute_chains(&[], 0.01).unwrap().status,
+        ChainStatus::Success
+    );
+    assert!(compute_chains(&[], 0.01).unwrap().chains.is_empty());
+    assert_eq!(
+        compute_chains(&[left, left], 0.01).unwrap().status,
         ChainStatus::Overlap
     );
 }

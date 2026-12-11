@@ -4,9 +4,9 @@ use std::sync::{
 };
 
 use boxdd::{
-    Aabb, BodyDef, CastControl, ChainDef, Circle, DebugDrawCmd, DebugDrawOptions,
+    Aabb, BodyDef, CastControl, ChainDef, ChainStatus, Circle, DebugDrawCmd, DebugDrawOptions,
     DebugDrawRecorder, DynamicTree, Polygon, Position, QueryFilter, ShapeDef, Vec2, WeldJointDef,
-    World,
+    World, compute_chains,
 };
 
 const TIME_STEP: f32 = 1.0 / 60.0;
@@ -22,13 +22,21 @@ pub extern "C" fn wasm_smoke_test(expected_double: i32) -> i32 {
     let floor_shape = world
         .create_polygon_shape(floor, ShapeDef::default(), Polygon::box_(4.0, 0.5))
         .expect("static floor shape");
+    let tri = Polygon::from_points(
+        &[[6.0, -1.0].into(), [8.0, -1.0].into(), [7.0, 1.0].into()],
+        0.0,
+    )
+    .expect("triangle polygon");
+    let built = compute_chains(&[tri], 0.01).expect("compute_chains");
+    assert_eq!(built.status, ChainStatus::Success);
+    assert_eq!(built.chains.len(), 1);
     let chain = world
         .create_chain(
             floor,
-            ChainDef::new([[6.0, -1.0], [8.0, -1.0], [8.0, 1.0], [6.0, 1.0]]).is_loop(true),
+            ChainDef::new(built.chains[0].points.iter().copied()).is_loop(true),
         )
-        .expect("static chain");
-    assert_eq!(world.chain(chain).expect("live chain").segment_count(), 4);
+        .expect("static chain from compute_chains");
+    assert_eq!(world.chain(chain).expect("live chain").segment_count(), 3);
     let body = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 3.0)));
     let circle = world
         .create_circle_shape(

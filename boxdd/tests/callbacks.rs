@@ -5,15 +5,11 @@ use std::thread;
 
 use boxdd::body::BodyDef;
 use boxdd::shapes::ShapeDef;
-use boxdd::world::WorldCallbacks;
 use boxdd::{
-    BodyId, Circle, Manifold, Polygon, Position, Rot, ShapeId, SurfaceMaterial, Vec2, World,
-    WorldDef,
+    BodyId, Circle, Polygon, Position, Rot, ShapeId, SurfaceMaterial, Vec2, World, WorldDef,
 };
 
 const DT: f32 = 1.0 / 60.0;
-
-static_assertions::assert_impl_all!(WorldCallbacks: Send, Sync);
 
 fn contact_scene(def: WorldDef, shape_def: ShapeDef) -> (World, ShapeId, ShapeId) {
     let mut world = World::new(def.gravity(Vec2::ZERO));
@@ -189,16 +185,13 @@ fn pre_continuous_can_skip_impact_or_panic_without_unwinding_into_box2d() {
     let (mut world, wall, bullet_shape, bullet) = continuous_scene();
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
-    world.set_pre_solve_and_continuous_callbacks(
-        None::<fn(ShapeId, ShapeId, &mut Manifold)>,
-        Some(move |shape_a, shape_b, point: Position, normal: Vec2| {
-            assert_eq!((shape_a, shape_b), (wall, bullet_shape));
-            assert!(point.is_finite() && point.x.abs() < 0.25);
-            assert!(normal.x < -0.9);
-            observed.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    );
+    world.set_pre_continuous_callback(move |shape_a, shape_b, point: Position, normal: Vec2| {
+        assert_eq!((shape_a, shape_b), (wall, bullet_shape));
+        assert!(point.is_finite() && point.x.abs() < 0.25);
+        assert!(normal.x < -0.9);
+        observed.fetch_add(1, Ordering::Relaxed);
+        false
+    });
     world.step(DT, 4);
     assert!(calls.load(Ordering::Relaxed) > 0);
     assert!(world.body(bullet).unwrap().position().x > 0.5);
@@ -207,14 +200,11 @@ fn pre_continuous_can_skip_impact_or_panic_without_unwinding_into_box2d() {
         .body_mut(bullet)
         .unwrap()
         .set_transform([-2.0_f32, 0.0], Rot::IDENTITY);
-    world.set_pre_solve_and_continuous_callbacks(
-        None::<fn(ShapeId, ShapeId, &mut Manifold)>,
-        Some(|_, _, _, _| panic!("pre-continuous failed")),
-    );
+    world.set_pre_continuous_callback(|_, _, _, _| panic!("pre-continuous failed"));
     let panic = catch_unwind(AssertUnwindSafe(|| world.step(DT, 4))).unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"pre-continuous failed"));
     assert!(world.body(bullet).unwrap().position().x < 0.0);
-    world.clear_pre_solve_callback();
+    world.clear_pre_continuous_callback();
     world.step(DT, 4);
 }
 
