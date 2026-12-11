@@ -3,63 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(_MSC_VER)
-#define BOXDD_ALIGNOF(type) __alignof(type)
-#else
-#define BOXDD_ALIGNOF(type) _Alignof(type)
-#endif
-
-size_t boxdd_abi_probe_tree_node_size(void)
-{
-	return sizeof(b2TreeNode);
-}
-
-size_t boxdd_abi_probe_tree_node_alignment(void)
-{
-	return BOXDD_ALIGNOF(b2TreeNode);
-}
-
-size_t boxdd_abi_probe_tree_node_aabb_offset(void)
-{
-	return offsetof(b2TreeNode, aabb);
-}
-
-size_t boxdd_abi_probe_tree_node_category_bits_offset(void)
-{
-	return offsetof(b2TreeNode, categoryBits);
-}
-
-size_t boxdd_abi_probe_tree_node_children_offset(void)
-{
-	return offsetof(b2TreeNode, children);
-}
-
-size_t boxdd_abi_probe_tree_node_user_data_offset(void)
-{
-	return offsetof(b2TreeNode, userData);
-}
-
-size_t boxdd_abi_probe_tree_node_parent_offset(void)
-{
-	return offsetof(b2TreeNode, parent);
-}
-
-size_t boxdd_abi_probe_tree_node_next_offset(void)
-{
-	return offsetof(b2TreeNode, next);
-}
-
-size_t boxdd_abi_probe_tree_node_height_offset(void)
-{
-	return offsetof(b2TreeNode, height);
-}
-
-size_t boxdd_abi_probe_tree_node_flags_offset(void)
-{
-	return offsetof(b2TreeNode, flags);
-}
-
-bool boxdd_abi_probe_invoke_alloc(b2AllocFcn* callback)
+bool boxdd_abi_probe_invoke_alloc(b2AllocCallbackFcn* callback)
 {
 	if (callback == NULL)
 	{
@@ -69,7 +13,7 @@ bool boxdd_abi_probe_invoke_alloc(b2AllocFcn* callback)
 	return memory != NULL && ((uintptr_t)memory % (uintptr_t)16) == (uintptr_t)0;
 }
 
-bool boxdd_abi_probe_invoke_free(b2FreeFcn* callback)
+bool boxdd_abi_probe_invoke_free(b2FreeCallbackFcn* callback)
 {
 	if (callback == NULL)
 	{
@@ -80,7 +24,7 @@ bool boxdd_abi_probe_invoke_free(b2FreeFcn* callback)
 	return memory == UINT64_C(0x123456789ABCDEF0);
 }
 
-int boxdd_abi_probe_invoke_assert(b2AssertFcn* callback)
+int boxdd_abi_probe_invoke_assert(b2AssertCallbackFcn* callback)
 {
 	if (callback == NULL)
 	{
@@ -89,7 +33,7 @@ int boxdd_abi_probe_invoke_assert(b2AssertFcn* callback)
 	return callback("boxdd-condition", "boxdd-file.c", 73);
 }
 
-bool boxdd_abi_probe_invoke_log(b2LogFcn* callback)
+bool boxdd_abi_probe_invoke_log(b2LogCallbackFcn* callback)
 {
 	if (callback == NULL)
 	{
@@ -99,7 +43,7 @@ bool boxdd_abi_probe_invoke_log(b2LogFcn* callback)
 	return true;
 }
 
-bool boxdd_abi_probe_invoke_task(b2TaskCallback* callback, void* context)
+bool boxdd_abi_probe_invoke_task(b2TaskCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -115,7 +59,7 @@ static void boxdd_abi_probe_nested_task(void* taskContext)
 	*calls += 1u;
 }
 
-uint32_t boxdd_abi_probe_invoke_enqueue_task(b2EnqueueTaskCallback* callback, void* context)
+uint32_t boxdd_abi_probe_invoke_enqueue_task(b2EnqueueTaskCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -129,7 +73,7 @@ uint32_t boxdd_abi_probe_invoke_enqueue_task(b2EnqueueTaskCallback* callback, vo
 	return status;
 }
 
-bool boxdd_abi_probe_invoke_finish_task(b2FinishTaskCallback* callback, void* context)
+bool boxdd_abi_probe_invoke_finish_task(b2FinishTaskCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -140,7 +84,7 @@ bool boxdd_abi_probe_invoke_finish_task(b2FinishTaskCallback* callback, void* co
 	return userTask == UINT64_C(0xA5A55A5AF0F00F0F);
 }
 
-float boxdd_abi_probe_invoke_friction(b2FrictionCallback* callback)
+float boxdd_abi_probe_invoke_friction(b2FrictionCallbackFcn* callback)
 {
 	if (callback == NULL)
 	{
@@ -149,7 +93,7 @@ float boxdd_abi_probe_invoke_friction(b2FrictionCallback* callback)
 	return callback(0.25f, UINT64_C(101), 0.75f, UINT64_C(202));
 }
 
-float boxdd_abi_probe_invoke_restitution(b2RestitutionCallback* callback)
+float boxdd_abi_probe_invoke_restitution(b2RestitutionCallbackFcn* callback)
 {
 	if (callback == NULL)
 	{
@@ -199,7 +143,7 @@ float boxdd_abi_probe_invoke_tree_box_cast(b2TreeBoxCastCallbackFcn* callback, v
 	return callback(&input, 19, UINT64_C(23), context);
 }
 
-bool boxdd_abi_probe_invoke_custom_filter(b2CustomFilterFcn* callback, void* context)
+bool boxdd_abi_probe_invoke_custom_filter(b2CustomFilterCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -216,7 +160,29 @@ bool boxdd_abi_probe_invoke_custom_filter(b2CustomFilterFcn* callback, void* con
 	return callback(shapeA, shapeB, context);
 }
 
-bool boxdd_abi_probe_invoke_pre_solve(b2PreSolveFcn* callback, void* context)
+bool boxdd_abi_probe_invoke_pre_solve(b2PreSolveCallbackFcn* callback, void* context)
+{
+	if (callback == NULL || context == NULL)
+	{
+		return false;
+	}
+	b2ShapeId shapeA = {0};
+	shapeA.index1 = 53;
+	shapeA.world0 = 59;
+	shapeA.generation = 61;
+	b2ShapeId shapeB = {0};
+	shapeB.index1 = 67;
+	shapeB.world0 = 71;
+	shapeB.generation = 73;
+	b2Manifold manifold = {0};
+	manifold.normal.x = 0.0f;
+	manifold.normal.y = 1.0f;
+	manifold.pointCount = 1;
+	callback(shapeA, shapeB, &manifold, context);
+	return manifold.pointCount == 0;
+}
+
+bool boxdd_abi_probe_invoke_pre_continuous(b2PreContinuousCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -239,7 +205,7 @@ bool boxdd_abi_probe_invoke_pre_solve(b2PreSolveFcn* callback, void* context)
 	return callback(shapeA, shapeB, point, normal, context);
 }
 
-bool boxdd_abi_probe_invoke_overlap_result(b2OverlapResultFcn* callback, void* context)
+bool boxdd_abi_probe_invoke_overlap_result(b2OverlapResultCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -252,7 +218,7 @@ bool boxdd_abi_probe_invoke_overlap_result(b2OverlapResultFcn* callback, void* c
 	return callback(shape, context);
 }
 
-float boxdd_abi_probe_invoke_cast_result(b2CastResultFcn* callback, void* context)
+float boxdd_abi_probe_invoke_cast_result(b2CastResultCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{
@@ -271,7 +237,7 @@ float boxdd_abi_probe_invoke_cast_result(b2CastResultFcn* callback, void* contex
 	return callback(shape, point, normal, 0.375f, context);
 }
 
-bool boxdd_abi_probe_invoke_plane_result(b2PlaneResultFcn* callback, void* context)
+bool boxdd_abi_probe_invoke_plane_result(b2PlaneResultCallbackFcn* callback, void* context)
 {
 	if (callback == NULL || context == NULL)
 	{

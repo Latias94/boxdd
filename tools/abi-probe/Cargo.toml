@@ -11,16 +11,11 @@ default = []
 double-precision = ["boxdd-sys/double-precision"]
 
 [dependencies]
-# Workspace inheritance cannot disable dependency default features for this qualification fixture.
-boxdd-sys = { path = "../../boxdd-sys", default-features = false, features = ["build-from-source"] }
+boxdd-sys = { path = "../../boxdd-sys", default-features = false }
 
 [build-dependencies]
 cc.workspace = true
 ctest.workspace = true
-diffy.workspace = true
-sha2.workspace = true
-toml.workspace = true
-tempfile.workspace = true
 
 [[bin]]
 name = "abi-ctest"

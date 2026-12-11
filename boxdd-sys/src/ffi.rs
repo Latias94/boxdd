@@ -1,14 +1,5 @@
 #![allow(clippy::approx_constant)]
 
-#[cfg(all(
-    target_family = "wasm",
-    not(any(
-        all(target_arch = "wasm32", target_os = "unknown", target_env = ""),
-        all(target_arch = "wasm32", target_os = "wasi", target_env = "p1")
-    ))
-))]
-compile_error!("boxdd-sys supports WASM targets only for wasm32-unknown-unknown and wasm32-wasip1");
-
 include!(env!("BOXDD_SYS_BINDINGS_FILE"));
 
 /// Default collision mask exported by Box2D's public C API.

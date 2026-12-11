@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 boxdd = { path = "../../boxdd", default-features = false, optional = true }
-boxdd-sys = { path = "../../boxdd-sys", default-features = false, features = ["build-from-source"], optional = true }
+boxdd-sys = { path = "../../boxdd-sys", default-features = false, optional = true }
 
 [features]
 default = []
