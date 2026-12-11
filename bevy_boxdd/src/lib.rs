@@ -1,31 +1,33 @@
-//! Bevy integration for the `boxdd` Box2D bindings.
+//! Headless Bevy 0.19 integration for Box2D 3.3-dev.
 //!
-//! The core `boxdd` crate stays engine-agnostic. This crate owns the Bevy-specific
-//! plugin, ECS components, resources, systems, and examples.
-//!
-//! Bevy [`bevy_transform::components::Transform`] translations are local to
-//! [`BoxddWorldOrigin`]. Absolute world-space APIs use [`boxdd::Position`] and
-//! require an explicit checked conversion at the boundary.
-
-#[cfg(doc)]
-#[doc(hidden)]
-#[doc = include_str!("../MIGRATION.md")]
-pub mod migration_0_5_to_0_6_doctests {}
+//! Add [`BoxddPhysicsPlugin::default()`], spawn a [`RigidBody`] with a [`Collider`], and
+//! read the results in or after [`BoxddPhysicsSet::Writeback`]. Coordinates are Bevy-local.
+#![forbid(unsafe_code)]
 
 pub mod components;
-pub mod errors;
-pub mod math;
+pub mod effects;
+#[cfg(feature = "gizmos")]
+pub mod gizmos;
+pub mod joints;
 pub mod messages;
 pub mod origin;
 pub mod plugin;
 pub mod prelude;
+pub mod queries;
 pub mod resources;
-mod systems;
+
+mod bodies;
+mod colliders;
+mod math;
 
 pub use boxdd;
 pub use components::*;
-pub use math::*;
+pub use effects::*;
+#[cfg(feature = "gizmos")]
+pub use gizmos::BoxddDebugDrawPlugin;
+pub use joints::*;
 pub use messages::*;
 pub use origin::*;
 pub use plugin::*;
-pub use resources::*;
+pub use queries::*;
+pub use resources::{BoxddPhysicsWorld, BoxddWorldRead};
