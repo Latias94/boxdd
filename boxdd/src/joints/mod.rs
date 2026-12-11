@@ -1,8 +1,42 @@
 //! Constraint joint definitions and typed handles for all 10 Box2D 3.3-dev joint types.
 //!
-//! Fleshed out by Wave 1B Worker 2 (`JointType` locked here for `Error`).
+//! Definitions describe the joint frames and tuning at creation time. A [`crate::World`] creates
+//! joints by ID and lends out shared or exclusive handles for inspecting and changing them.
 
 use boxdd_sys::ffi;
+
+mod base;
+#[macro_use]
+mod definition;
+#[macro_use]
+mod handle;
+
+mod distance;
+mod filter;
+mod motion_lock;
+mod motor;
+mod mover;
+mod pogo;
+mod prismatic;
+mod revolute;
+mod weld;
+mod wheel;
+
+pub use base::JointBase;
+pub use distance::{DistanceJointDef, DistanceJointMut, DistanceJointRef};
+pub use filter::{FilterJointDef, FilterJointMut, FilterJointRef};
+pub use handle::{JointMut, JointRef};
+pub use motion_lock::{MotionLockJointDef, MotionLockJointMut, MotionLockJointRef};
+pub use motor::{MotorJointDef, MotorJointMut, MotorJointRef};
+pub use mover::{MoverJointDef, MoverJointMut, MoverJointRef};
+pub use pogo::{PogoJointDef, PogoJointMut, PogoJointRef};
+pub use prismatic::{PrismaticJointDef, PrismaticJointMut, PrismaticJointRef};
+pub use revolute::{RevoluteJointDef, RevoluteJointMut, RevoluteJointRef};
+pub use weld::{WeldJointDef, WeldJointMut, WeldJointRef};
+pub use wheel::{WheelJointDef, WheelJointMut, WheelJointRef};
+
+#[cfg(test)]
+mod tests;
 
 /// Concrete kind of a Box2D joint.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
