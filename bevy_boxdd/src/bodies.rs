@@ -109,7 +109,7 @@ pub(crate) fn body_changed(mut world: DeferredWorld, context: HookContext) {
 }
 
 pub(crate) fn parent_removed(
-    event: On<Remove, ChildOf>,
+    event: On<Remove<ChildOf>>,
     physics: Option<ResMut<BoxddPhysicsWorld>>,
 ) {
     if let Some(mut physics) = physics {

@@ -192,7 +192,7 @@ impl Plugin for BoxddPhysicsPlugin {
     }
 }
 
-fn entity_disabled(event: On<Add, Disabled>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
+fn entity_disabled(event: On<Add<Disabled>>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
     let Some(mut physics) = physics else {
         return;
     };
@@ -205,7 +205,7 @@ fn entity_disabled(event: On<Add, Disabled>, physics: Option<ResMut<BoxddPhysics
     }
 }
 
-fn entity_enabled(event: On<Remove, Disabled>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
+fn entity_enabled(event: On<Remove<Disabled>>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
     let Some(mut physics) = physics else {
         return;
     };
@@ -222,7 +222,7 @@ fn entity_enabled(event: On<Remove, Disabled>, physics: Option<ResMut<BoxddPhysi
 }
 
 fn transform_removed(
-    event: On<Remove, Transform>,
+    event: On<Remove<Transform>>,
     physics: Option<ResMut<BoxddPhysicsWorld>>,
     positions: Option<ResMut<BodyPositions>>,
 ) {

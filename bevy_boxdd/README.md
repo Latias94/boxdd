@@ -1,18 +1,18 @@
 # bevy_boxdd
 
-Headless Bevy 0.19 integration for Box2D 3.3-dev. The default configuration uses Bevy `Vec2` and `Transform` for 2D positions and runs on Bevy's `FixedUpdate` schedule.
+Headless Bevy 0.20 integration for Box2D 3.3-dev. The default configuration uses Bevy `Vec2` and `Transform` for 2D positions and runs on Bevy's `FixedUpdate` schedule.
 
 ## Quick Start
 
-This guide targets the 0.7 API. When developing against a repository checkout (with its Box2D submodule initialized), depend on the crate by path; once published, use `bevy_boxdd = "0.7"`. Add the Bevy crates below to run the example.
+This guide targets the 0.8 API. When developing against a repository checkout (with its Box2D submodule initialized), depend on the crate by path; once published, use `bevy_boxdd = "0.8"`. Add the Bevy crates below to run the example.
 
 ```toml
 [dependencies]
 bevy_boxdd = { path = "../boxdd/bevy_boxdd" }
-bevy_app = "0.19"
-bevy_ecs = "0.19"
-bevy_math = "0.19"
-bevy_transform = "0.19"
+bevy_app = "0.20"
+bevy_ecs = "0.20"
+bevy_math = "0.20"
+bevy_transform = "0.20"
 ```
 
 ```rust
@@ -85,4 +85,4 @@ From a repository checkout with the Box2D submodule initialized, run each with `
 | `buoyancy` | Water and wind acting on a floating body |
 | `child_colliders` | Compound shape ownership and removal |
 
-See [MIGRATION.md](MIGRATION.md) for the 3.3-dev integration changes.
+See [MIGRATION.md](MIGRATION.md) for upgrade notes (including Bevy 0.20 and Box2D 3.3-dev changes).

@@ -1,4 +1,12 @@
-# Migrating from 0.6 to 0.7 (Box2D 3.3-dev)
+# Migration Guide
+
+## Migrating from 0.7 to 0.8 (Bevy 0.20)
+
+- Upgrade Bevy dependencies from `0.19` to `0.20` (`0.20.x`). `bevy_math 0.20` now uses `glam 0.33`, matching `boxdd`.
+- Import `Aabb2d` (used by `overlap_aabb` and `BoxddDebugDrawCommand::Bounds`) from `bevy_shape::Aabb2d` (or `bevy::prelude::Aabb2d`) instead of `bevy_math::bounding::Aabb2d`, matching Bevy 0.20's `bevy_shape` crate split.
+- `boxdd` and `boxdd-sys` carry no API changes in `0.8.0` and bump in lockstep with `bevy_boxdd`.
+
+## Migrating from 0.6 to 0.7 (Box2D 3.3-dev)
 
 | Previous API | Replacement |
 | --- | --- |

@@ -9,6 +9,23 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+This coordinated `boxdd`, `boxdd-sys`, and `bevy_boxdd` release upgrades the Bevy integration to Bevy `0.20` (`0.20.1`).
+
+### 0.8 Breaking Changes
+
+- `bevy_boxdd` now targets Bevy `0.20` (`bevy_app`, `bevy_ecs`, `bevy_math`, `bevy_shape`, `bevy_time`, `bevy_transform`, and optional `bevy_gizmos`, `bevy_color`, `bevy_reflect`).
+- `overlap_aabb` and `BoxddDebugDrawCommand::Bounds` now take and expose `bevy_shape::Aabb2d` instead of `bevy_math::bounding::Aabb2d`, following Bevy 0.20's `bevy_shape` crate split. [Bevy migration guide](bevy_boxdd/MIGRATION.md)
+
+### Changed
+
+- Updated `bevy_boxdd` lifecycle observers to Bevy 0.20's single-parameter `On<Add<T>>` / `On<Remove<T>>` event-pattern API and moved `Capsule2d` gizmo rendering to `bevy_shape::Capsule2d`.
+- Unified `bevy_math 0.20` and `boxdd` onto `glam 0.33`.
+- Bumped `boxdd-sys`, `boxdd`, and `bevy_boxdd` in lockstep to `0.8.0` with no `boxdd` / `boxdd-sys` API changes.
+
+## [0.7.0] - 2026-12-11
+
 ### 0.7 Breaking Changes
 
 - Build pinned Box2D 3.3-dev (`1b7aa84`) from unmodified upstream sources and refreshed single- and double-precision bindings.

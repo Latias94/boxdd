@@ -7,8 +7,9 @@ use bevy_gizmos::{
     AppGizmoBuilder,
     prelude::{GizmoConfigGroup, GizmoPrimitive2d, Gizmos},
 };
-use bevy_math::{Isometry2d, Rot2, Vec2, primitives::Capsule2d};
+use bevy_math::{Isometry2d, Rot2, Vec2};
 use bevy_reflect::Reflect;
+use bevy_shape::Capsule2d;
 use bevy_transform::components::Transform;
 use boxdd::{Aabb, DebugDraw, Position, WorldTransform};
 

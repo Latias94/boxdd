@@ -3,7 +3,8 @@ use bevy_boxdd::{
     boxdd::{Capsule, Circle, ShapeProxy},
     prelude::*,
 };
-use bevy_math::{Vec2, bounding::Aabb2d};
+use bevy_math::Vec2;
+use bevy_shape::Aabb2d;
 
 fn main() {
     let mut app = App::new();

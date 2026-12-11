@@ -1,4 +1,4 @@
-//! Headless Bevy 0.19 integration for Box2D 3.3-dev.
+//! Headless Bevy 0.20 integration for Box2D 3.3-dev.
 //!
 //! Add [`BoxddPhysicsPlugin::default()`], spawn a [`RigidBody`] with a [`Collider`], and
 //! read the results in or after [`BoxddPhysicsSet::Writeback`]. Coordinates are Bevy-local.
