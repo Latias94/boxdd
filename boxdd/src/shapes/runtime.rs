@@ -379,7 +379,7 @@ impl ShapeMut<'_> {
 }
 
 macro_rules! shape_geometry {
-    ($kind:ident, $get:ident, $create:ident, $set:ident, $ffi_get:ident, $ffi_create:ident, $ffi_set:ident, $valid:ident) => {
+    ($kind:ident, $get:ident, $create:ident, $set:ident, $ffi_get:ident, $ffi_create:ident, $ffi_set:ident, $valid:ident, $from_raw:expr) => {
         impl World {
             /// Attach a shape to a live body in this world.
             pub fn $create(
@@ -423,7 +423,7 @@ macro_rules! shape_geometry {
             #[must_use]
             pub fn $get(&self) -> Option<$kind> {
                 (self.shape_type() == ShapeType::$kind)
-                    .then(|| unsafe { ffi::$ffi_get(self.raw()) }.into())
+                    .then(|| ($from_raw)(unsafe { ffi::$ffi_get(self.raw()) }))
             }
         }
 
@@ -459,7 +459,8 @@ shape_geometry!(
     b2Shape_GetCircle,
     b2CreateCircleShape,
     b2Shape_SetCircle,
-    valid_circle
+    valid_circle,
+    Circle::from
 );
 shape_geometry!(
     Capsule,
@@ -469,7 +470,8 @@ shape_geometry!(
     b2Shape_GetCapsule,
     b2CreateCapsuleShape,
     b2Shape_SetCapsule,
-    valid_capsule
+    valid_capsule,
+    Capsule::from
 );
 shape_geometry!(
     Segment,
@@ -479,7 +481,8 @@ shape_geometry!(
     b2Shape_GetSegment,
     b2CreateSegmentShape,
     b2Shape_SetSegment,
-    valid_segment
+    valid_segment,
+    Segment::from
 );
 shape_geometry!(
     Polygon,
@@ -489,7 +492,8 @@ shape_geometry!(
     b2Shape_GetPolygon,
     b2CreatePolygonShape,
     b2Shape_SetPolygon,
-    valid_polygon
+    valid_polygon,
+    Polygon::from_raw
 );
 shape_geometry!(
     ChainSegment,
@@ -499,7 +503,8 @@ shape_geometry!(
     b2Shape_GetChainSegment,
     b2CreateChainSegmentShape,
     b2Shape_SetChainSegment,
-    valid_chain_segment
+    valid_chain_segment,
+    ChainSegment::from
 );
 
 fn nonnegative(value: f32) -> bool {
@@ -538,7 +543,7 @@ fn valid_chain_segment(segment: ChainSegment) -> bool {
 pub(super) fn valid_polygon(polygon: Polygon) -> bool {
     let raw = polygon.as_raw();
     let count = raw.count as usize;
-    (1..=MAX_POLYGON_VERTICES).contains(&count)
+    (3..=MAX_POLYGON_VERTICES).contains(&count)
         && nonnegative(raw.radius)
         && polygon.centroid().is_finite()
         && raw.vertices[..count]

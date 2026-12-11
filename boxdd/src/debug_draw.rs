@@ -17,19 +17,25 @@ use crate::{Aabb, Position, Vec2, World, WorldTransform};
 pub struct HexColor(pub u32);
 
 impl HexColor {
-    pub const BLACK: Self = Self(ffi::b2HexColor_b2_colorBlack);
-    pub const WHITE: Self = Self(ffi::b2HexColor_b2_colorWhite);
-    pub const RED: Self = Self(ffi::b2HexColor_b2_colorRed);
+    pub const BLACK: Self = Self::from_raw(ffi::b2HexColor_b2_colorBlack);
+    pub const WHITE: Self = Self::from_raw(ffi::b2HexColor_b2_colorWhite);
+    pub const RED: Self = Self::from_raw(ffi::b2HexColor_b2_colorRed);
     pub const GREEN: Self = Self::from_rgb(0, 255, 0);
-    pub const BLUE: Self = Self(ffi::b2HexColor_b2_colorBlue);
-    pub const YELLOW: Self = Self(ffi::b2HexColor_b2_colorYellow);
-    pub const CYAN: Self = Self(ffi::b2HexColor_b2_colorCyan);
-    pub const MAGENTA: Self = Self(ffi::b2HexColor_b2_colorMagenta);
-    pub const GRAY: Self = Self(ffi::b2HexColor_b2_colorGray);
-    pub const BOX2D_RED: Self = Self(ffi::b2HexColor_b2_colorBox2DRed);
-    pub const BOX2D_GREEN: Self = Self(ffi::b2HexColor_b2_colorBox2DGreen);
-    pub const BOX2D_BLUE: Self = Self(ffi::b2HexColor_b2_colorBox2DBlue);
-    pub const BOX2D_YELLOW: Self = Self(ffi::b2HexColor_b2_colorBox2DYellow);
+    pub const BLUE: Self = Self::from_raw(ffi::b2HexColor_b2_colorBlue);
+    pub const YELLOW: Self = Self::from_raw(ffi::b2HexColor_b2_colorYellow);
+    pub const CYAN: Self = Self::from_raw(ffi::b2HexColor_b2_colorCyan);
+    pub const MAGENTA: Self = Self::from_raw(ffi::b2HexColor_b2_colorMagenta);
+    pub const GRAY: Self = Self::from_raw(ffi::b2HexColor_b2_colorGray);
+    pub const BOX2D_RED: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DRed);
+    pub const BOX2D_GREEN: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DGreen);
+    pub const BOX2D_BLUE: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DBlue);
+    pub const BOX2D_YELLOW: Self = Self::from_raw(ffi::b2HexColor_b2_colorBox2DYellow);
+
+    #[inline]
+    #[allow(clippy::unnecessary_cast)]
+    const fn from_raw(raw: ffi::b2HexColor) -> Self {
+        Self(raw as u32)
+    }
 
     #[must_use]
     pub const fn from_rgb(red: u8, green: u8, blue: u8) -> Self {
@@ -458,8 +464,12 @@ unsafe extern "C" fn draw_polygon<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            let vertices = slice::from_raw_parts(vertices.cast::<Vec2>(), count as usize);
-            drawer.draw_polygon(transform.into(), vertices, HexColor(color));
+            let vertices = if count <= 0 || vertices.is_null() {
+                &[]
+            } else {
+                slice::from_raw_parts(vertices.cast::<Vec2>(), count as usize)
+            };
+            drawer.draw_polygon(transform.into(), vertices, HexColor::from_raw(color));
         });
     }
 }
@@ -474,8 +484,17 @@ unsafe extern "C" fn draw_solid_polygon<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            let vertices = slice::from_raw_parts(vertices.cast::<Vec2>(), count as usize);
-            drawer.draw_solid_polygon(transform.into(), vertices, radius, HexColor(color));
+            let vertices = if count <= 0 || vertices.is_null() {
+                &[]
+            } else {
+                slice::from_raw_parts(vertices.cast::<Vec2>(), count as usize)
+            };
+            drawer.draw_solid_polygon(
+                transform.into(),
+                vertices,
+                radius,
+                HexColor::from_raw(color),
+            );
         });
     }
 }
@@ -488,7 +507,7 @@ unsafe extern "C" fn draw_circle<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            drawer.draw_circle(center.into(), radius, HexColor(color))
+            drawer.draw_circle(center.into(), radius, HexColor::from_raw(color))
         })
     };
 }
@@ -502,7 +521,12 @@ unsafe extern "C" fn draw_solid_circle<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            drawer.draw_solid_circle(transform.into(), center.into(), radius, HexColor(color))
+            drawer.draw_solid_circle(
+                transform.into(),
+                center.into(),
+                radius,
+                HexColor::from_raw(color),
+            )
         });
     }
 }
@@ -516,7 +540,7 @@ unsafe extern "C" fn draw_solid_capsule<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            drawer.draw_solid_capsule(p1.into(), p2.into(), radius, HexColor(color))
+            drawer.draw_solid_capsule(p1.into(), p2.into(), radius, HexColor::from_raw(color))
         })
     };
 }
@@ -529,7 +553,7 @@ unsafe extern "C" fn draw_line<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            drawer.draw_line(p1.into(), p2.into(), HexColor(color))
+            drawer.draw_line(p1.into(), p2.into(), HexColor::from_raw(color))
         })
     };
 }
@@ -549,7 +573,7 @@ unsafe extern "C" fn draw_point<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            drawer.draw_point(position.into(), size, HexColor(color))
+            drawer.draw_point(position.into(), size, HexColor::from_raw(color))
         })
     };
 }
@@ -562,8 +586,12 @@ unsafe extern "C" fn draw_string<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            let text = CStr::from_ptr(text).to_string_lossy();
-            drawer.draw_string(position.into(), &text, HexColor(color));
+            let text = if text.is_null() {
+                std::borrow::Cow::Borrowed("")
+            } else {
+                CStr::from_ptr(text).to_string_lossy()
+            };
+            drawer.draw_string(position.into(), &text, HexColor::from_raw(color));
         });
     }
 }
@@ -575,7 +603,7 @@ unsafe extern "C" fn draw_bounds<D: DebugDraw>(
 ) {
     unsafe {
         with_drawer::<D>(context, |drawer| {
-            drawer.draw_bounds(bounds.into(), HexColor(color))
+            drawer.draw_bounds(bounds.into(), HexColor::from_raw(color))
         })
     };
 }

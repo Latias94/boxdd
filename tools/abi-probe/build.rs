@@ -117,6 +117,23 @@ fn generate_ctest(
     }
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         generator.flag("/wd4201");
+        // MSVC gives non-negative C enums a signed `int` underlying type, while Unix/Wasm
+        // compilers give them `unsigned int`. Both share identical 4-byte layout and ABI for all
+        // Box2D enum values (< 2^31), so skip signedness-only checks on pregenerated `c_uint`
+        // aliases when targeting MSVC.
+        generator.skip_signededness(|name| {
+            matches!(
+                name,
+                "b2BodyType"
+                    | "b2ChainStatus"
+                    | "b2HexColor"
+                    | "b2JointType"
+                    | "b2ReplayQueryType"
+                    | "b2ShapeType"
+                    | "b2TOIState"
+                    | "b2TaskType"
+            )
+        });
     }
     ctest::generate_test(&mut generator, &bindings, "abi_ctest.rs")
         .map(|_| ())

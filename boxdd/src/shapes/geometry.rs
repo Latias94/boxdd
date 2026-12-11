@@ -535,15 +535,13 @@ impl Polygon {
     }
 
     #[inline]
+    pub(crate) const fn from_raw(raw: ffi::b2Polygon) -> Self {
+        Self { raw }
+    }
+
+    #[inline]
     pub(crate) const fn as_raw(&self) -> &ffi::b2Polygon {
         &self.raw
-    }
-}
-
-impl From<ffi::b2Polygon> for Polygon {
-    #[inline]
-    fn from(raw: ffi::b2Polygon) -> Self {
-        Self { raw }
     }
 }
 
@@ -672,13 +670,6 @@ impl ShapeProxy {
     #[inline]
     pub(crate) const fn as_raw(&self) -> &ffi::b2ShapeProxy {
         &self.raw
-    }
-}
-
-impl From<ffi::b2ShapeProxy> for ShapeProxy {
-    #[inline]
-    fn from(raw: ffi::b2ShapeProxy) -> Self {
-        Self { raw }
     }
 }
 

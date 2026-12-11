@@ -14,6 +14,13 @@ joint_definition! {
         linear_damping_ratio: f32 => linearDampingRatio,
         angular_damping_ratio: f32 => angularDampingRatio,
     }
+    validate(def) {
+        is_non_negative(def.linear_hertz)
+            && is_non_negative(def.angular_hertz)
+            && is_non_negative(def.linear_damping_ratio)
+            && is_non_negative(def.angular_damping_ratio)
+            => "weld joint stiffness and damping must be non-negative"
+    }
 }
 
 typed_joint! {

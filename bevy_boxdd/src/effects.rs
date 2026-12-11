@@ -124,6 +124,13 @@ pub(crate) fn apply_volumes(
 ) {
     for (volume, transform) in &water {
         let center = transform.translation.truncate();
+        let Some(proxy) = region(volume.half_extents) else {
+            log::warn!("BuoyancyVolume requires positive finite half_extents");
+            continue;
+        };
+        if !center.is_finite() {
+            continue;
+        }
         let surface = WaterSurface {
             position: center + Vec2::Y * volume.half_extents.y,
             normal: Vec2::Y,
@@ -133,7 +140,6 @@ pub(crate) fn apply_volumes(
             angular_drag: volume.angular_drag,
             wake: volume.wake,
         };
-        let proxy = region(volume.half_extents);
         let origin = physics.to_world(center);
         physics
             .parts_mut()
@@ -144,8 +150,15 @@ pub(crate) fn apply_volumes(
         }
     }
     for (zone, transform) in &wind {
-        let proxy = region(zone.half_extents);
-        let origin = physics.to_world(transform.translation.truncate());
+        let center = transform.translation.truncate();
+        let Some(proxy) = region(zone.half_extents) else {
+            log::warn!("WindZone requires positive finite half_extents");
+            continue;
+        };
+        if !center.is_finite() {
+            continue;
+        }
+        let origin = physics.to_world(center);
         physics
             .parts_mut()
             .0
@@ -156,6 +169,7 @@ pub(crate) fn apply_volumes(
     }
 }
 
-fn region(half_extents: Vec2) -> ShapeProxy {
-    ShapeProxy::from_polygon(&Polygon::box_(half_extents.x, half_extents.y))
+fn region(half_extents: Vec2) -> Option<ShapeProxy> {
+    (half_extents.is_finite() && half_extents.min_element() > 0.0)
+        .then(|| ShapeProxy::from_polygon(&Polygon::box_(half_extents.x, half_extents.y)))
 }

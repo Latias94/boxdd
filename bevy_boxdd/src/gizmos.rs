@@ -137,7 +137,7 @@ fn polygon(
     radius: f32,
     color: HexColor,
 ) {
-    if radius == 0.0 {
+    if radius <= 0.0 || vertices.len() < 2 {
         gizmos.lineloop_2d(vertices.iter().map(|&v| point(transform, v)), rgb(color));
         return;
     }

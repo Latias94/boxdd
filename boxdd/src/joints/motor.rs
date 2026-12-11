@@ -1,3 +1,4 @@
+use super::base::is_non_negative;
 use crate::Vec2;
 
 joint_definition! {
@@ -15,6 +16,17 @@ joint_definition! {
         angular_damping_ratio: f32 => angularDampingRatio,
         max_spring_force: f32 => maxSpringForce,
         max_spring_torque: f32 => maxSpringTorque,
+    }
+    validate(def) {
+        is_non_negative(def.max_velocity_force)
+            && is_non_negative(def.max_velocity_torque)
+            && is_non_negative(def.linear_hertz)
+            && is_non_negative(def.linear_damping_ratio)
+            && is_non_negative(def.angular_hertz)
+            && is_non_negative(def.angular_damping_ratio)
+            && is_non_negative(def.max_spring_force)
+            && is_non_negative(def.max_spring_torque)
+            => "motor joint force, torque, stiffness, and damping values must be non-negative"
     }
 }
 

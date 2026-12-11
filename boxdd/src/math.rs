@@ -984,9 +984,23 @@ pub fn hash_bytes(hash: u32, data: &[u8]) -> u32 {
 
 #[cfg(feature = "bytemuck")]
 mod bytemuck_interop {
+    use core::mem::size_of;
+
     use super::*;
 
-    // SAFETY: All listed types are `#[repr(C)]` aggregates of `f32`/`f64` with zero padding bytes.
+    const _: () = {
+        assert!(size_of::<Vec2>() == 2 * size_of::<f32>());
+        assert!(size_of::<Position>() == 2 * size_of::<WorldScalar>());
+        assert!(size_of::<CosSin>() == 2 * size_of::<f32>());
+        assert!(size_of::<Rot>() == 2 * size_of::<f32>());
+        assert!(size_of::<Transform>() == size_of::<Vec2>() + size_of::<Rot>());
+        assert!(size_of::<Mat22>() == 2 * size_of::<Vec2>());
+        assert!(size_of::<Aabb>() == 2 * size_of::<Vec2>());
+        assert!(size_of::<Plane>() == size_of::<Vec2>() + size_of::<f32>());
+    };
+
+    // SAFETY: All listed types are `#[repr(C)]` aggregates of `f32`/`f64` with zero padding bytes,
+    // verified by the compile-time size assertions above.
     unsafe impl bytemuck::Zeroable for Vec2 {}
     unsafe impl bytemuck::Pod for Vec2 {}
     unsafe impl bytemuck::Zeroable for Position {}

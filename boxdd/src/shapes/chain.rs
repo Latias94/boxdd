@@ -328,7 +328,9 @@ impl ChainMut<'_> {
     }
 
     pub fn set_all_surface_materials(&mut self, material: SurfaceMaterial) {
-        unsafe { ffi::b2Chain_SetAllSurfaceMaterials(self.id.into_raw(), &material.into()) };
+        if valid_material(material) {
+            unsafe { ffi::b2Chain_SetAllSurfaceMaterials(self.id.into_raw(), &material.into()) };
+        }
     }
 
     pub fn destroy(self) {
@@ -395,9 +397,12 @@ pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> ChainBuildRe
                 vertex_count <= i32::MAX as usize,
                 "too many chain builder vertices"
             );
+            // Keep cell indices strictly inside +/-2^30 so `floorf(x / cellSize) +/- 1` in Box2D's
+            // 3x3 spatial-hash lookup can never overflow signed 32-bit `int`.
+            const MAX_GRID_COORD: f32 = 1_073_741_824.0;
             assert!(
                 raw.vertices[..raw.count as usize].iter().all(|point| {
-                    (point.x / cell_size).abs().max((point.y / cell_size).abs()) < i32::MAX as f32
+                    (point.x / cell_size).abs().max((point.y / cell_size).abs()) < MAX_GRID_COORD
                 }),
                 "polygon vertex outside the chain builder grid"
             );
@@ -422,7 +427,7 @@ pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> ChainBuildRe
         ffi::b2ChainStatus_b2_chainStatusOverlap => ChainStatus::Overlap,
         _ => unreachable!("unknown Box2D chain status"),
     };
-    let chains = if raw.0.chainCount == 0 {
+    let chains = if raw.0.chainCount <= 0 || raw.0.chains.is_null() {
         Vec::new()
     } else {
         // SAFETY: The result owns these initialized arrays until NativeChains frees them.
@@ -430,7 +435,11 @@ pub fn compute_chains(polygons: &[Polygon], weld_tolerance: f32) -> ChainBuildRe
         chains
             .iter()
             .map(|chain| {
-                let points = unsafe { slice::from_raw_parts(chain.points, chain.count as usize) };
+                let points = if chain.count <= 0 || chain.points.is_null() {
+                    &[]
+                } else {
+                    unsafe { slice::from_raw_parts(chain.points, chain.count as usize) }
+                };
                 ChainLoop {
                     points: points.iter().copied().map(Vec2::from).collect(),
                 }

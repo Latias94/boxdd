@@ -130,7 +130,7 @@ impl JointEvents {
 /// # Safety
 /// A nonempty input must point to `count` initialized events for the duration of the copy.
 unsafe fn copy_events<T: Copy, E>(events: *const T, count: i32, map: impl FnMut(T) -> E) -> Vec<E> {
-    if count == 0 {
+    if count <= 0 || events.is_null() {
         return Vec::new();
     }
     unsafe { slice::from_raw_parts(events, count as usize) }

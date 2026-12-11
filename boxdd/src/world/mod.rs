@@ -422,6 +422,17 @@ impl World {
     #[must_use]
     pub fn new(def: WorldDef) -> Self {
         assert_not_in_callback("World::new");
+        assert!(
+            def.gravity.is_finite()
+                && def.restitution_threshold.is_finite()
+                && def.hit_event_threshold.is_finite()
+                && def.contact_hertz.is_finite()
+                && def.contact_damping_ratio.is_finite()
+                && def.contact_speed.is_finite()
+                && def.maximum_linear_speed.is_finite()
+                && def.maximum_linear_speed > 0.0,
+            "invalid WorldDef parameters"
+        );
         debug_assert_eq!(
             unsafe { ffi::b2IsDoublePrecision() },
             boxdd_sys::IS_DOUBLE_PRECISION,
@@ -432,13 +443,14 @@ impl World {
             let _guard = WORLD_SLOTS_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let raw = unsafe { ffi::b2CreateWorld(&raw_def) };
+            assert!(
+                unsafe { ffi::b2World_IsValid(raw) },
+                "Box2D failed to create a world (exceeded B2_MAX_WORLDS)"
+            );
             mark_world_created();
-            unsafe { ffi::b2CreateWorld(&raw_def) }
+            raw
         };
-        assert!(
-            unsafe { ffi::b2World_IsValid(raw) },
-            "Box2D failed to create a world (exceeded B2_MAX_WORLDS)"
-        );
         let token = WorldToken::next();
         Self {
             raw,

@@ -18,7 +18,9 @@ struct AllocHeader {
 const MIN_ALIGN: usize = 16;
 
 unsafe fn alloc_impl(alignment: usize, size: usize, zeroed: bool) -> *mut c_void {
-    let align = alignment.max(MIN_ALIGN).next_power_of_two();
+    let Some(align) = alignment.max(MIN_ALIGN).checked_next_power_of_two() else {
+        return core::ptr::null_mut();
+    };
     let payload_size = size.max(1);
     let Some(total_size) = payload_size.checked_add(align) else {
         return core::ptr::null_mut();

@@ -1,3 +1,4 @@
+use super::base::is_non_negative;
 use crate::Vec2;
 
 joint_definition! {
@@ -9,6 +10,10 @@ joint_definition! {
         linear_velocity: Vec2 => linearVelocity,
         /// Maximum force along each axis in newtons.
         max_velocity_force: Vec2 => maxVelocityForce,
+    }
+    validate(def) {
+        is_non_negative(def.max_velocity_force.x) && is_non_negative(def.max_velocity_force.y)
+            => "mover joint max_velocity_force components must be non-negative"
     }
 }
 

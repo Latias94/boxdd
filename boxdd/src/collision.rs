@@ -158,8 +158,7 @@ impl From<ffi::b2CastOutput> for CastOutput {
     }
 }
 
-// The public raw conversion on ShapeProxy also permits user-supplied counts. Box2D indexes
-// fixed-size arrays with this count, so reject invalid inputs before handing it to C.
+// Defense in depth: Box2D indexes fixed-size arrays with `count`, so verify invariants before FFI.
 pub(crate) fn raw_proxy(proxy: &ShapeProxy) -> &ffi::b2ShapeProxy {
     let raw = proxy.as_raw();
     assert!(
