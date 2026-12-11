@@ -1,58 +1,59 @@
+//! Inspect draw callbacks and collect owned commands for a renderer.
+
 use boxdd::{
-    BodyBuilder, DebugDraw, DebugDrawOptions, HexColor, Position, ShapeDef, Vec2, WorldTransform,
-    shapes,
+    BodyDef, Circle, DebugDraw, DebugDrawCmd, DebugDrawOptions, DebugDrawRecorder, HexColor,
+    Polygon, Position, ShapeDef, Vec2, World, WorldTransform,
 };
 
-struct Printer;
+#[derive(Default)]
+struct ShapeCounter {
+    circles: usize,
+    polygons: usize,
+}
 
-impl DebugDraw for Printer {
-    fn draw_polygon(&mut self, transform: WorldTransform, vertices: &[Vec2], color: HexColor) {
-        println!(
-            "polygon {} verts at ({:.2},{:.2}) color={:#x}",
-            vertices.len(),
-            transform.position().x,
-            transform.position().y,
-            color.rgb_u32()
-        );
+impl DebugDraw for ShapeCounter {
+    fn draw_solid_polygon(&mut self, _: WorldTransform, _: &[Vec2], _: f32, _: HexColor) {
+        self.polygons += 1;
     }
-    fn draw_segment(&mut self, p1: Position, p2: Position, _color: HexColor) {
-        println!(
-            "segment ({:.2},{:.2})->({:.2},{:.2})",
-            p1.x, p1.y, p2.x, p2.y
-        );
-    }
-    fn draw_string(&mut self, p: Position, s: &str, _color: HexColor) {
-        println!("label at ({:.2},{:.2}): {}", p.x, p.y, s);
+
+    fn draw_solid_circle(&mut self, _: WorldTransform, _: Vec2, _: f32, _: HexColor) {
+        self.circles += 1;
     }
 }
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let foundation = boxdd::Foundation::initialize_default()?;
-    let def = boxdd::WorldBuilder::from(foundation.world_def())
-        .gravity(Vec2::new(0.0, -9.8))
-        .build()?;
-    let mut world = foundation.create_world(def)?;
-    // ground (ID-style, no RAII wrappers)
-    let ground_def = BodyBuilder::from(foundation.body_def()).build()?;
-    let ground_id = world.create_body(ground_def)?;
-    let sdef = ShapeDef::builder().density(0.0).build()?;
-    let ground_poly = shapes::box_polygon(10.0, 0.5).expect("valid polygon geometry");
-    let _gs = world.body(ground_id)?.create_polygon(&sdef, &ground_poly)?;
+fn inspect(world: &World) {
+    let options = DebugDrawOptions::default().shapes(true);
+    let mut counter = ShapeCounter::default();
+    world.debug_draw(&mut counter, options);
 
-    // dynamic box
-    let body_def = BodyBuilder::from(foundation.body_def())
-        .position(Vec2::new(0.0, 4.0))
-        .build()?;
-    let body_id = world.create_body(body_def)?;
-    let sdef_dyn = ShapeDef::builder().density(1.0).build()?;
-    let dyn_poly = shapes::box_polygon(0.5, 0.5).expect("valid polygon geometry");
-    let _bs = world.body(body_id)?.create_polygon(&sdef_dyn, &dyn_poly)?;
+    // The recorder owns its commands. It can also append into a borrowed Vec.
+    let mut recorder = DebugDrawRecorder::new();
+    world.debug_draw(&mut recorder, options);
+    let commands = world.debug_draw_collect(options);
+    assert_eq!(commands, recorder.into_commands());
+    let center = commands
+        .iter()
+        .find_map(|command| match command {
+            DebugDrawCmd::SolidCircle {
+                transform, center, ..
+            } => Some(transform.transform_point(*center)),
+            _ => None,
+        })
+        .expect("solid circle command");
+    println!(
+        "Drew {} polygon and {} circle. Recorded {} commands with a circle center at {center:?}.",
+        counter.polygons,
+        counter.circles,
+        commands.len(),
+    );
+}
 
-    let mut drawer = Printer;
-    let opts = DebugDrawOptions::default();
-    for _ in 0..3 {
-        drop(world.step(1.0 / 60.0, 4)?);
-        world.debug_draw(&mut drawer, opts)?;
-    }
+fn main() -> boxdd::Result<()> {
+    let mut world = World::default();
+    let ground = world.create_body(BodyDef::static_body());
+    world.create_polygon_shape(ground, ShapeDef::default(), Polygon::box_(4.0, 0.25))?;
+    let ball = world.create_body(BodyDef::dynamic().position(Position::new(1.0, 2.0)));
+    world.create_circle_shape(ball, ShapeDef::default(), Circle::unit(0.5))?;
+    inspect(&world);
     Ok(())
 }

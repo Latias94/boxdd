@@ -7,7 +7,7 @@ description = "Safe, ergonomic Rust bindings for Box2D v3"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme = "../README.md"
+readme = "README.md"
 documentation = "https://docs.rs/boxdd"
 keywords = ["box2d", "physics", "game", "simulation"]
 categories = ["game-engines"]
@@ -32,8 +32,6 @@ bytemuck = { workspace = true, optional = true }
 
 [features]
 default = []
-# Build the ImGui + Glow testbed example when this feature is enabled
-imgui-glow-testbed = []
 
 # Optional integration features
 # Enable serde for basic value/config types (Vec2, Rot, Transform, etc.)
@@ -56,25 +54,9 @@ no-default-features = false
 features = []
 rustdoc-args = ["--cfg", "docsrs"]
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-dear-imgui-rs = "0.15"
-dear-imgui-winit = "0.15"
-dear-imgui-glow = "0.15"
-winit = "0.30"
-glow = "0.17"
-glutin = "0.32"
-glutin-winit = "0.5"
-env_logger = "0.11.11"
-
 [dev-dependencies]
 serde_json = { workspace = true }
 static_assertions = { workspace = true }
-trybuild = { workspace = true }
-
-[[example]]
-name = "testbed_imgui_glow"
-path = "examples/testbed/main.rs"
-required-features = ["imgui-glow-testbed"]
 
 [[example]]
 name = "mint_interop"

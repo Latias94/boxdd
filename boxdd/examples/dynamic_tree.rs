@@ -1,42 +1,59 @@
-use boxdd::{Aabb, DynamicTree, TreeCastControl, TreeRayCastInput, Vec2};
+//! Maintain opaque broad-phase proxies and query them without a physics world.
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let _foundation = boxdd::Foundation::initialize_default()?;
-    let mut tree = DynamicTree::new()?;
-    let player = tree.create_proxy(
-        Aabb::from_center_half_extents(Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.5))?,
-        0b01,
-        100,
-    )?;
-    let crate_proxy = tree.create_proxy(
-        Aabb::from_center_half_extents(Vec2::new(3.0, 0.0), Vec2::new(0.5, 0.5))?,
-        0b10,
-        200,
-    )?;
+use boxdd::{Aabb, DynamicTree, TreeBoxCastInput, TreeRayCastInput, Vec2};
 
-    println!("created proxies: {:?}, {:?}", player, crate_proxy);
+fn main() {
+    let mut tree = DynamicTree::new(8);
+    let solid = 0b01;
+    let decoration = 0b10;
+    let half_size = Vec2::splat(0.5);
+    let fixed = tree.create_proxy(
+        Aabb::from_center_half_extents([2.0, 0.0], half_size),
+        solid,
+        101,
+    );
+    let moving = tree.create_proxy(
+        Aabb::from_center_half_extents([5.0, 3.0], half_size),
+        decoration,
+        202,
+    );
 
-    let mut nearby = Vec::new();
-    tree.query(
-        Aabb::from_center_half_extents(Vec2::ZERO, Vec2::new(2.0, 2.0))?,
-        u64::MAX,
-        &mut |id, user_data| {
-            nearby.push((id, user_data));
-            true
-        },
-    )?;
-    println!("nearby proxies: {nearby:?}");
+    tree.move_proxy(
+        moving,
+        Aabb::from_center_half_extents([5.0, 0.65], half_size),
+    );
+    tree.set_category_bits(moving, solid);
+    let rebuilt = tree.rebuild(true);
+    // The opaque proxy IDs and associated payloads survive the rebuild.
+    assert_eq!(tree.user_data(fixed), 101);
+    assert_eq!(tree.user_data(moving), 202);
 
-    let mut first_hit = None;
-    tree.ray_cast(
-        TreeRayCastInput::new(Vec2::new(-2.0, 0.0), Vec2::new(8.0, 0.0))?,
-        u64::MAX,
-        &mut |_, id, user_data| {
-            first_hit = Some((id, user_data));
-            TreeCastControl::Terminate
-        },
-    )?;
-    println!("first broad-phase ray hit: {first_hit:?}");
+    let mut candidates = Vec::with_capacity(8);
+    tree.overlap_aabb_into(Aabb::new([0.0, -1.0], [8.0, 2.0]), solid, &mut candidates);
+    let overlaps = candidates.len();
 
-    Ok(())
+    // Casts return AABB candidates. An application can then test its actual geometry.
+    let translation = 8.0 * Vec2::X;
+    tree.cast_ray_into(
+        TreeRayCastInput::new(Vec2::ZERO, translation),
+        solid,
+        &mut candidates,
+    );
+    let ray_candidates = candidates.len();
+    let start_box = Aabb::from_center_half_extents(Vec2::ZERO, [0.25, 0.25]);
+    tree.cast_box_into(
+        TreeBoxCastInput::new(start_box, translation),
+        solid,
+        &mut candidates,
+    );
+    let box_candidates = candidates.len();
+
+    tree.destroy_proxy(moving);
+    println!(
+        "Rebuilt {rebuilt} leaves and retained {} proxy after deletion",
+        tree.proxy_count()
+    );
+    println!(
+        "Found {overlaps} overlap, {ray_candidates} ray, and {box_candidates} box cast candidates"
+    );
 }

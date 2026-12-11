@@ -1,12 +1,20 @@
-use boxdd::Vec2;
+//! Drop a box onto the ground and print its resting height.
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let foundation = boxdd::Foundation::initialize_default()?;
-    let def = boxdd::WorldBuilder::from(foundation.world_def())
-        .gravity(Vec2::new(0.0, -9.8))
-        .build()?;
-    let mut world = foundation.create_world(def)?;
-    println!("gravity before: {:?}", world.gravity()?);
-    drop(world.step(1.0 / 60.0, 4)?);
+use boxdd::{BodyDef, Polygon, Position, ShapeDef, World};
+
+fn main() -> boxdd::Result<()> {
+    let mut world = World::default();
+    let ground = world.create_body(BodyDef::static_body().position(Position::new(0.0, -0.5)));
+    world.create_polygon_shape(ground, ShapeDef::default(), Polygon::box_(8.0, 0.5))?;
+
+    let falling_box = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 4.0)));
+    world.create_polygon_shape(falling_box, ShapeDef::default(), Polygon::square(0.5))?;
+
+    for _ in 0..120 {
+        world.step(1.0 / 60.0, 4);
+    }
+
+    let height = world.body(falling_box).expect("falling box").position().y;
+    println!("Box settled at y = {height:.2} m");
     Ok(())
 }
