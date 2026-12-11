@@ -1,5 +1,6 @@
 use boxdd_sys::ffi;
 
+use crate::core::global::{huge_length, linear_slop};
 use crate::{BodyId, Error, Position, Result, World};
 
 use super::JointBase;
@@ -29,6 +30,10 @@ joint_definition! {
     validate(def) {
         def.rest_length > 0.0 && def.lower_spring_force <= def.upper_spring_force
             => "expected a positive rest length and an ordered spring force range"
+    }
+    prepare(def, operation) {
+        (def.min_length, def.max_length) = ordered_limits(def.min_length, def.max_length)
+            .ok_or_else(|| Error::invalid_argument(operation, "length limits must be finite"))?;
     }
 }
 
@@ -63,12 +68,26 @@ impl DistanceJointDef {
         self
     }
 
+    /// Set length limits in metres. At creation, finite bounds are clamped to Box2D's supported
+    /// range and ordered from shorter to longer.
     #[must_use]
     pub const fn limits(mut self, lower: f32, upper: f32) -> Self {
         self.min_length = lower;
         self.max_length = upper;
         self
     }
+}
+
+fn ordered_limits(first: f32, second: f32) -> Option<(f32, f32)> {
+    if !first.is_finite() || !second.is_finite() {
+        return None;
+    }
+    let min = linear_slop();
+    let max = huge_length();
+    Some((
+        first.min(second).clamp(min, max),
+        first.max(second).clamp(min, max),
+    ))
 }
 
 typed_joint! {
@@ -132,7 +151,7 @@ impl DistanceJointMut<'_> {
 
     /// Set the length limits in metres. Box2D clamps and orders the values.
     pub fn set_limits(&mut self, lower: f32, upper: f32) {
-        if lower.is_finite() && upper.is_finite() {
+        if let Some((lower, upper)) = ordered_limits(lower, upper) {
             unsafe { ffi::b2DistanceJoint_SetLimits(self.0.raw_mut(), lower, upper) };
         }
     }

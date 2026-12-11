@@ -2,17 +2,16 @@ use std::borrow::Borrow;
 
 use boxdd_sys::ffi;
 
-use super::{
-    Capsule, ChainSegment, Circle, MAX_POLYGON_VERTICES, Polygon, Segment, ShapeDef, ShapeType,
-};
+use super::{Capsule, ChainSegment, Circle, Polygon, Segment, ShapeDef, ShapeType};
 use crate::body::BodyMut;
 use crate::contact::ContactData;
 use crate::core::ffi_vec::collect_ffi_vec;
+use crate::core::global::linear_slop;
 use crate::core::user_data::UserDataKind;
 use crate::error::{Error, Result};
 use crate::filter::Filter;
 use crate::id::{BodyId, ChainId, ShapeId};
-use crate::math::{Aabb, Position, Vec2};
+use crate::math::{Aabb, Position, Vec2, is_non_negative};
 use crate::tuning::{MassData, SurfaceMaterial};
 use crate::world::World;
 
@@ -208,9 +207,12 @@ macro_rules! shape_getters {
         /// Visitors from the last sensor update. An ID can outlive its visitor shape.
         #[must_use]
         pub fn sensor_data(&self) -> Vec<ShapeId> {
-            collect_ffi_vec(self.sensor_capacity() as i32, |out, capacity| unsafe {
-                ffi::b2Shape_GetSensorData(self.raw(), out, capacity)
-            })
+            // SAFETY: Box2D fills the prefix it reports, up to `capacity` visitor IDs.
+            unsafe {
+                collect_ffi_vec(self.sensor_capacity() as i32, |out, capacity| {
+                    ffi::b2Shape_GetSensorData(self.raw(), out, capacity)
+                })
+            }
             .into_iter()
             .map(|raw| self.world.wrap_shape(raw))
             .collect()
@@ -223,9 +225,12 @@ macro_rules! shape_getters {
 
         #[must_use]
         pub fn contact_data(&self) -> Vec<ContactData> {
-            collect_ffi_vec(self.contact_capacity() as i32, |out, capacity| unsafe {
-                ffi::b2Shape_GetContactData(self.raw(), out, capacity)
-            })
+            // SAFETY: Box2D fills the prefix it reports, up to `capacity` contacts.
+            unsafe {
+                collect_ffi_vec(self.contact_capacity() as i32, |out, capacity| {
+                    ffi::b2Shape_GetContactData(self.raw(), out, capacity)
+                })
+            }
             .into_iter()
             .map(|raw| ContactData::from_raw(self.world, raw))
             .collect()
@@ -258,15 +263,21 @@ impl ShapeMut<'_> {
     }
 
     pub fn set_density(&mut self, density: f32, update_body_mass: bool) {
-        unsafe { ffi::b2Shape_SetDensity(self.raw(), density, update_body_mass) };
+        if is_non_negative(density) {
+            unsafe { ffi::b2Shape_SetDensity(self.raw(), density, update_body_mass) };
+        }
     }
 
     pub fn set_friction(&mut self, friction: f32) {
-        unsafe { ffi::b2Shape_SetFriction(self.raw(), friction) };
+        if is_non_negative(friction) {
+            unsafe { ffi::b2Shape_SetFriction(self.raw(), friction) };
+        }
     }
 
     pub fn set_restitution(&mut self, restitution: f32) {
-        unsafe { ffi::b2Shape_SetRestitution(self.raw(), restitution) };
+        if is_non_negative(restitution) {
+            unsafe { ffi::b2Shape_SetRestitution(self.raw(), restitution) };
+        }
     }
 
     pub fn set_user_material(&mut self, material: u64) {
@@ -274,7 +285,9 @@ impl ShapeMut<'_> {
     }
 
     pub fn set_surface_material(&mut self, material: SurfaceMaterial) {
-        unsafe { ffi::b2Shape_SetSurfaceMaterial(self.raw(), &material.into()) };
+        if valid_material(material) {
+            unsafe { ffi::b2Shape_SetSurfaceMaterial(self.raw(), &material.into()) };
+        }
     }
 
     pub fn set_filter(&mut self, filter: Filter) {
@@ -299,11 +312,15 @@ impl ShapeMut<'_> {
 
     /// Apply aerodynamic drag and lift using a world-space wind velocity.
     pub fn apply_wind(&mut self, wind: impl Into<Vec2>, drag: f32, lift: f32, wake: bool) {
-        unsafe { ffi::b2Shape_ApplyWind(self.raw(), wind.into().into(), drag, lift, wake) };
+        let wind = wind.into();
+        if wind.is_finite() && is_non_negative(drag) && lift.is_finite() {
+            unsafe { ffi::b2Shape_ApplyWind(self.raw(), wind.into(), drag, lift, wake) };
+        }
     }
 
-    /// Apply buoyancy and drag to the submerged part of this shape. `water_normal` is a unit vector
-    /// pointing out of the water and `water_position` is any point on its surface.
+    /// Apply buoyancy and drag to the submerged part of this shape. `water_normal` is a finite
+    /// nonzero vector pointing out of the water and is normalized before use. `water_position`
+    /// is any point on its surface. Density and drag coefficients must be finite and non-negative.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_buoyancy(
         &mut self,
@@ -315,13 +332,25 @@ impl ShapeMut<'_> {
         angular_drag: f32,
         wake: bool,
     ) {
+        let water_normal = water_normal.into().normalize_or_zero();
+        let water_position = water_position.into();
+        let water_velocity = water_velocity.into();
+        if water_normal == Vec2::ZERO
+            || !water_position.is_finite()
+            || !water_velocity.is_finite()
+            || !is_non_negative(density)
+            || !is_non_negative(linear_drag)
+            || !is_non_negative(angular_drag)
+        {
+            return;
+        }
         unsafe {
             ffi::b2Shape_ApplyBuoyancy(
                 self.raw(),
-                water_normal.into().into(),
-                water_position.into().into(),
+                water_normal.into(),
+                water_position.into(),
                 density,
-                water_velocity.into().into(),
+                water_velocity.into(),
                 linear_drag,
                 angular_drag,
                 wake,
@@ -402,7 +431,7 @@ macro_rules! shape_geometry {
                 let def = *def.borrow();
                 let geometry = *geometry.borrow();
                 let operation = concat!("BodyMut::", stringify!($create));
-                if !nonnegative(def.density) || !valid_material(def.material) {
+                if !is_non_negative(def.density) || !valid_material(def.material) {
                     return Err(Error::invalid_argument(
                         operation,
                         "invalid density or surface material",
@@ -507,29 +536,25 @@ shape_geometry!(
     ChainSegment::from
 );
 
-fn nonnegative(value: f32) -> bool {
-    value.is_finite() && value >= 0.0
-}
-
 pub(super) fn valid_material(material: SurfaceMaterial) -> bool {
-    nonnegative(material.friction)
-        && nonnegative(material.restitution)
-        && nonnegative(material.rolling_resistance)
+    is_non_negative(material.friction)
+        && is_non_negative(material.restitution)
+        && is_non_negative(material.rolling_resistance)
         && material.tangent_speed.is_finite()
 }
 
 pub(super) fn points_separated(first: Vec2, second: Vec2) -> bool {
-    let slop = 0.005 * crate::length_units_per_meter();
+    let slop = linear_slop();
     let distance_squared = (second - first).length_squared();
     distance_squared.is_finite() && distance_squared > slop * slop
 }
 
 fn valid_circle(circle: Circle) -> bool {
-    circle.center.is_finite() && nonnegative(circle.radius)
+    circle.center.is_finite() && is_non_negative(circle.radius)
 }
 
 fn valid_capsule(capsule: Capsule) -> bool {
-    points_separated(capsule.center1, capsule.center2) && nonnegative(capsule.radius)
+    points_separated(capsule.center1, capsule.center2) && is_non_negative(capsule.radius)
 }
 
 fn valid_segment(segment: Segment) -> bool {
@@ -540,14 +565,6 @@ fn valid_chain_segment(segment: ChainSegment) -> bool {
     segment.ghost1.is_finite() && segment.ghost2.is_finite() && valid_segment(segment.segment)
 }
 
-pub(super) fn valid_polygon(polygon: Polygon) -> bool {
-    let raw = polygon.as_raw();
-    let count = raw.count as usize;
-    (3..=MAX_POLYGON_VERTICES).contains(&count)
-        && nonnegative(raw.radius)
-        && polygon.centroid().is_finite()
-        && raw.vertices[..count]
-            .iter()
-            .chain(&raw.normals[..count])
-            .all(|&vector| Vec2::from(vector).is_finite())
+fn valid_polygon(polygon: Polygon) -> bool {
+    polygon.is_valid()
 }

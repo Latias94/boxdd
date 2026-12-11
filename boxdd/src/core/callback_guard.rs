@@ -114,13 +114,15 @@ impl WorkerPanicSlot {
 
     #[inline]
     pub(crate) fn resume_if_panicked(&self) {
-        let payload = self
-            .payload
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(payload) = payload {
+        if let Some(payload) = self.take() {
             resume_unwind(payload);
         }
+    }
+
+    pub(crate) fn take(&self) -> Option<Box<dyn Any + Send>> {
+        self.payload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 }

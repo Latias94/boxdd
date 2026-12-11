@@ -8,6 +8,7 @@ use boxdd_sys::ffi;
 
 use crate::collision::raw_proxy;
 use crate::core::callback_guard::{SyncPanicSlot, assert_not_in_callback};
+use crate::core::global::{ensure_runtime_initialized, linear_slop};
 use crate::{
     Aabb, Capsule, Plane, Position, QueryFilter, ShapeId, ShapeProxy, Vec2, World, WorldTransform,
 };
@@ -142,6 +143,7 @@ pub fn solve_planes(
     target_delta: impl Into<Vec2>,
     planes: &mut [CollisionPlane],
 ) -> PlaneSolverResult {
+    ensure_runtime_initialized();
     let count = i32::try_from(planes.len()).expect("too many collision planes");
     // SAFETY: The layouts match and the slice is exclusively borrowed for the call.
     let result = unsafe {
@@ -392,6 +394,10 @@ impl World {
     }
 
     /// Cast a ray through the world. Hits arrive in traversal order.
+    ///
+    /// With `double-precision`, the broad phase rounds the origin to `f32`. Grazing rays at
+    /// large coordinates can miss by up to one `f32` ULP of the origin coordinate. Per-shape
+    /// intersection tests use the full-precision origin.
     pub fn cast_ray<F: FnMut(CastHit) -> CastControl>(
         &self,
         origin: impl Into<Position>,
@@ -445,6 +451,9 @@ impl World {
     }
 
     /// Find the closest ray hit. Box2D skips shapes that initially overlap the ray origin.
+    ///
+    /// With `double-precision`, the broad-phase origin still rounds to `f32`, giving grazing
+    /// rays the same one-ULP miss tolerance as [`World::cast_ray`].
     #[must_use]
     pub fn cast_ray_closest(
         &self,
@@ -559,8 +568,7 @@ impl World {
         assert_not_in_callback("World::cast_mover");
         let (origin, translation) = cast_motion(origin, translation);
         assert!(
-            mover.radius.is_finite()
-                && mover.radius > 2.0 * (0.005 * crate::length_units_per_meter()),
+            mover.radius.is_finite() && mover.radius > 2.0 * linear_slop(),
             "mover radius must exceed twice Box2D's linear slop"
         );
         unsafe {

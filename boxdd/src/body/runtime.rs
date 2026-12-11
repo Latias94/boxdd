@@ -9,7 +9,7 @@ use crate::core::ffi_vec::collect_ffi_vec;
 use crate::core::user_data::UserDataKind;
 use crate::error::Result;
 use crate::id::{BodyId, JointId, ShapeId};
-use crate::math::{Aabb, Position, Rot, Vec2, WorldTransform};
+use crate::math::{Aabb, Position, Rot, Vec2, WorldTransform, atan2, is_non_negative};
 use crate::tuning::MassData;
 use crate::world::World;
 
@@ -47,7 +47,7 @@ impl World {
                     def.safety_factor
                 ]
                 .into_iter()
-                .all(|value| value.is_finite() && value >= 0.0),
+                .all(is_non_negative),
             "invalid BodyDef"
         );
         let name = def
@@ -283,9 +283,12 @@ macro_rules! body_getters {
 
         #[must_use]
         pub fn shapes(&self) -> Vec<ShapeId> {
-            collect_ffi_vec(self.shape_count() as i32, |out, capacity| unsafe {
-                ffi::b2Body_GetShapes(self.raw(), out, capacity)
-            })
+            // SAFETY: Box2D fills the prefix it reports, up to `capacity` IDs.
+            unsafe {
+                collect_ffi_vec(self.shape_count() as i32, |out, capacity| {
+                    ffi::b2Body_GetShapes(self.raw(), out, capacity)
+                })
+            }
             .into_iter()
             .map(|raw| self.world.wrap_shape(raw))
             .collect()
@@ -298,9 +301,12 @@ macro_rules! body_getters {
 
         #[must_use]
         pub fn joints(&self) -> Vec<JointId> {
-            collect_ffi_vec(self.joint_count() as i32, |out, capacity| unsafe {
-                ffi::b2Body_GetJoints(self.raw(), out, capacity)
-            })
+            // SAFETY: Box2D fills the prefix it reports, up to `capacity` IDs.
+            unsafe {
+                collect_ffi_vec(self.joint_count() as i32, |out, capacity| {
+                    ffi::b2Body_GetJoints(self.raw(), out, capacity)
+                })
+            }
             .into_iter()
             .map(|raw| self.world.wrap_joint(raw))
             .collect()
@@ -313,9 +319,12 @@ macro_rules! body_getters {
 
         #[must_use]
         pub fn contact_data(&self) -> Vec<ContactData> {
-            collect_ffi_vec(self.contact_capacity() as i32, |out, capacity| unsafe {
-                ffi::b2Body_GetContactData(self.raw(), out, capacity)
-            })
+            // SAFETY: Box2D fills the prefix it reports, up to `capacity` contacts.
+            unsafe {
+                collect_ffi_vec(self.contact_capacity() as i32, |out, capacity| {
+                    ffi::b2Body_GetContactData(self.raw(), out, capacity)
+                })
+            }
             .into_iter()
             .map(|raw| ContactData::from_raw(self.world, raw))
             .collect()
@@ -359,33 +368,77 @@ impl BodyMut<'_> {
     }
 
     pub fn set_transform(&mut self, position: impl Into<Position>, rotation: Rot) {
-        unsafe { ffi::b2Body_SetTransform(self.raw(), position.into().into(), rotation.into()) };
+        let position = position.into();
+        if position.is_finite() && rotation.is_valid() {
+            unsafe { ffi::b2Body_SetTransform(self.raw(), position.into(), rotation.into()) };
+        }
     }
 
     pub fn set_linear_velocity(&mut self, velocity: impl Into<Vec2>) {
-        unsafe { ffi::b2Body_SetLinearVelocity(self.raw(), velocity.into().into()) };
+        let velocity = velocity.into();
+        if velocity.is_finite() {
+            unsafe { ffi::b2Body_SetLinearVelocity(self.raw(), velocity.into()) };
+        }
     }
 
     pub fn set_angular_velocity(&mut self, velocity: f32) {
-        unsafe { ffi::b2Body_SetAngularVelocity(self.raw(), velocity) };
+        if velocity.is_finite() {
+            unsafe { ffi::b2Body_SetAngularVelocity(self.raw(), velocity) };
+        }
     }
 
+    /// Set the velocities needed to reach `target` in `time_step` seconds. The time step must
+    /// be positive and the target transform, reciprocal time step, and resulting velocities
+    /// must be finite.
     pub fn set_target_transform(&mut self, target: WorldTransform, time_step: f32, wake: bool) {
+        if !time_step.is_finite()
+            || time_step <= 0.0
+            || !target.p.is_finite()
+            || !target.q.is_valid()
+        {
+            return;
+        }
+        let inverse_time_step = time_step.recip();
+        if !inverse_time_step.is_finite() {
+            return;
+        }
+
+        // Match Box2D's COM difference in world precision before narrowing to local f32 velocity.
+        let rotation = self.rotation();
+        let fixed_rotation = self.is_fixed_rotation();
+        let target_rotation = if fixed_rotation { rotation } else { target.q };
+        let target_center = WorldTransform::new(target.p, target_rotation)
+            .transform_point(self.local_center_of_mass());
+        let linear_velocity = (target_center - self.world_center_of_mass()) * inverse_time_step;
+        let angle = atan2(
+            rotation.c * target_rotation.s - rotation.s * target_rotation.c,
+            rotation.c * target_rotation.c + rotation.s * target_rotation.s,
+        );
+        if !linear_velocity.is_finite() || !(angle * inverse_time_step).is_finite() {
+            return;
+        }
         unsafe { ffi::b2Body_SetTargetTransform(self.raw(), target.into(), time_step, wake) };
     }
 
     pub fn apply_force(&mut self, force: impl Into<Vec2>, point: impl Into<Position>, wake: bool) {
-        unsafe {
-            ffi::b2Body_ApplyForce(self.raw(), force.into().into(), point.into().into(), wake)
-        };
+        let force = force.into();
+        let point = point.into();
+        if force.is_finite() && point.is_finite() {
+            unsafe { ffi::b2Body_ApplyForce(self.raw(), force.into(), point.into(), wake) };
+        }
     }
 
     pub fn apply_force_to_center(&mut self, force: impl Into<Vec2>, wake: bool) {
-        unsafe { ffi::b2Body_ApplyForceToCenter(self.raw(), force.into().into(), wake) };
+        let force = force.into();
+        if force.is_finite() {
+            unsafe { ffi::b2Body_ApplyForceToCenter(self.raw(), force.into(), wake) };
+        }
     }
 
     pub fn apply_torque(&mut self, torque: f32, wake: bool) {
-        unsafe { ffi::b2Body_ApplyTorque(self.raw(), torque, wake) };
+        if torque.is_finite() {
+            unsafe { ffi::b2Body_ApplyTorque(self.raw(), torque, wake) };
+        }
     }
 
     pub fn clear_forces(&mut self) {
@@ -398,26 +451,35 @@ impl BodyMut<'_> {
         point: impl Into<Position>,
         wake: bool,
     ) {
-        unsafe {
-            ffi::b2Body_ApplyLinearImpulse(
-                self.raw(),
-                impulse.into().into(),
-                point.into().into(),
-                wake,
-            )
-        };
+        let impulse = impulse.into();
+        let point = point.into();
+        if impulse.is_finite() && point.is_finite() {
+            unsafe {
+                ffi::b2Body_ApplyLinearImpulse(self.raw(), impulse.into(), point.into(), wake)
+            };
+        }
     }
 
     pub fn apply_linear_impulse_to_center(&mut self, impulse: impl Into<Vec2>, wake: bool) {
-        unsafe { ffi::b2Body_ApplyLinearImpulseToCenter(self.raw(), impulse.into().into(), wake) };
+        let impulse = impulse.into();
+        if impulse.is_finite() {
+            unsafe { ffi::b2Body_ApplyLinearImpulseToCenter(self.raw(), impulse.into(), wake) };
+        }
     }
 
     pub fn apply_angular_impulse(&mut self, impulse: f32, wake: bool) {
-        unsafe { ffi::b2Body_ApplyAngularImpulse(self.raw(), impulse, wake) };
+        if impulse.is_finite() {
+            unsafe { ffi::b2Body_ApplyAngularImpulse(self.raw(), impulse, wake) };
+        }
     }
 
     pub fn set_mass_data(&mut self, mass_data: MassData) {
-        unsafe { ffi::b2Body_SetMassData(self.raw(), mass_data.into()) };
+        if is_non_negative(mass_data.mass)
+            && is_non_negative(mass_data.rotational_inertia)
+            && mass_data.center.is_finite()
+        {
+            unsafe { ffi::b2Body_SetMassData(self.raw(), mass_data.into()) };
+        }
     }
 
     pub fn update_mass_from_shapes(&mut self) {
@@ -425,15 +487,21 @@ impl BodyMut<'_> {
     }
 
     pub fn set_linear_damping(&mut self, damping: f32) {
-        unsafe { ffi::b2Body_SetLinearDamping(self.raw(), damping) };
+        if is_non_negative(damping) {
+            unsafe { ffi::b2Body_SetLinearDamping(self.raw(), damping) };
+        }
     }
 
     pub fn set_angular_damping(&mut self, damping: f32) {
-        unsafe { ffi::b2Body_SetAngularDamping(self.raw(), damping) };
+        if is_non_negative(damping) {
+            unsafe { ffi::b2Body_SetAngularDamping(self.raw(), damping) };
+        }
     }
 
     pub fn set_gravity_scale(&mut self, scale: f32) {
-        unsafe { ffi::b2Body_SetGravityScale(self.raw(), scale) };
+        if scale.is_finite() {
+            unsafe { ffi::b2Body_SetGravityScale(self.raw(), scale) };
+        }
     }
 
     pub fn set_awake(&mut self, flag: bool) {
@@ -449,7 +517,9 @@ impl BodyMut<'_> {
     }
 
     pub fn set_sleep_threshold(&mut self, threshold: f32) {
-        unsafe { ffi::b2Body_SetSleepThreshold(self.raw(), threshold) };
+        if is_non_negative(threshold) {
+            unsafe { ffi::b2Body_SetSleepThreshold(self.raw(), threshold) };
+        }
     }
 
     pub fn enable(&mut self) {
@@ -469,7 +539,9 @@ impl BodyMut<'_> {
     }
 
     pub fn set_safety_factor(&mut self, factor: f32) {
-        unsafe { ffi::b2Body_SetSafetyFactor(self.raw(), factor) };
+        if is_non_negative(factor) {
+            unsafe { ffi::b2Body_SetSafetyFactor(self.raw(), factor) };
+        }
     }
 
     pub fn enable_contact_recycling(&mut self, flag: bool) {
@@ -544,6 +616,22 @@ mod tests {
 
     use super::*;
     use crate::shapes::{Circle, ShapeDef};
+
+    #[test]
+    fn target_transform_rejects_unrepresentable_velocities() {
+        let mut world = World::default();
+        let body = world.create_body(BodyDef::dynamic().linear_velocity(Vec2::Y));
+        let mut body = world.body_mut(body).unwrap();
+        let target = WorldTransform::new(Position::new(8.0, 0.0), Rot::IDENTITY);
+
+        for time_step in [0.0, f32::from_bits(1), f32::MIN_POSITIVE] {
+            body.set_target_transform(target, time_step, true);
+            assert_eq!(body.linear_velocity(), Vec2::Y);
+        }
+
+        body.set_target_transform(target, 0.5, true);
+        assert_eq!(body.linear_velocity(), Vec2::new(16.0, 0.0));
+    }
 
     #[test]
     fn destroying_body_releases_attached_joint_data_and_preserves_event_ids() {

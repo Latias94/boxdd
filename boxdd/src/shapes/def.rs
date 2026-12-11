@@ -1,5 +1,6 @@
 use boxdd_sys::ffi;
 
+use crate::core::global::ensure_runtime_initialized;
 use crate::filter::Filter;
 use crate::tuning::SurfaceMaterial;
 
@@ -25,6 +26,7 @@ pub struct ShapeDef {
 
 impl Default for ShapeDef {
     fn default() -> Self {
+        ensure_runtime_initialized();
         let raw = unsafe { ffi::b2DefaultShapeDef() };
         Self {
             material: raw.material.into(),

@@ -8,6 +8,7 @@ use core::ptr;
 use boxdd_sys::ffi;
 
 use crate::contact::LocalManifold;
+use crate::core::global::{ensure_native_hooks_initialized, ensure_runtime_initialized};
 use crate::{
     Capsule, ChainSegment, Circle, MAX_POLYGON_VERTICES, Polygon, Rot, Segment, ShapeProxy,
     Transform, Vec2,
@@ -38,6 +39,7 @@ impl RayCastInput {
     }
 
     pub(crate) fn into_raw(self) -> ffi::b2RayCastInput {
+        ensure_runtime_initialized();
         let raw = ffi::b2RayCastInput {
             origin: self.origin.into(),
             translation: self.translation.into(),
@@ -171,6 +173,7 @@ pub(crate) fn raw_proxy(proxy: &ShapeProxy) -> &ffi::b2ShapeProxy {
 }
 
 fn raw_polygon(polygon: &Polygon) -> &ffi::b2Polygon {
+    ensure_runtime_initialized();
     let raw = polygon.as_raw();
     assert!(
         (3..=MAX_POLYGON_VERTICES as i32).contains(&raw.count),
@@ -206,18 +209,21 @@ pub fn cast_ray_polygon(polygon: &Polygon, input: RayCastInput) -> CastOutput {
 /// Sweep a proxy against a circle in local space.
 #[must_use]
 pub fn cast_shape_circle(circle: &Circle, input: ShapeCastInput) -> CastOutput {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CastShapeCircle(&(*circle).into(), &input.into_raw()) }.into()
 }
 
 /// Sweep a proxy against a capsule in local space.
 #[must_use]
 pub fn cast_shape_capsule(capsule: &Capsule, input: ShapeCastInput) -> CastOutput {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CastShapeCapsule(&(*capsule).into(), &input.into_raw()) }.into()
 }
 
 /// Sweep a proxy against a segment in local space.
 #[must_use]
 pub fn cast_shape_segment(segment: &Segment, input: ShapeCastInput) -> CastOutput {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CastShapeSegment(&(*segment).into(), &input.into_raw()) }.into()
 }
 
@@ -230,6 +236,7 @@ pub fn cast_shape_polygon(polygon: &Polygon, input: ShapeCastInput) -> CastOutpu
 /// Sweep shape B against stationary shape A and report the hit in A's frame.
 #[must_use]
 pub fn cast_shape(input: ShapeCastPairInput) -> CastOutput {
+    ensure_runtime_initialized();
     let raw = ffi::b2ShapeCastPairInput {
         proxyA: *raw_proxy(&input.proxy_a),
         proxyB: *raw_proxy(&input.proxy_b),
@@ -301,6 +308,7 @@ impl SimplexCache {
 /// Compute a circle-circle contact manifold in A's frame.
 #[must_use]
 pub fn collide_circles(a: &Circle, b: &Circle, transform_b_in_a: Transform) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CollideCircles(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }.into()
 }
 
@@ -311,6 +319,7 @@ pub fn collide_capsule_and_circle(
     b: &Circle,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CollideCapsuleAndCircle(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }
         .into()
 }
@@ -322,6 +331,7 @@ pub fn collide_segment_and_circle(
     b: &Circle,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CollideSegmentAndCircle(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }
         .into()
 }
@@ -340,6 +350,7 @@ pub fn collide_polygon_and_circle(
 /// Compute a capsule-capsule contact manifold in A's frame.
 #[must_use]
 pub fn collide_capsules(a: &Capsule, b: &Capsule, transform_b_in_a: Transform) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CollideCapsules(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }.into()
 }
 
@@ -350,6 +361,7 @@ pub fn collide_segment_and_capsule(
     b: &Capsule,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe { ffi::b2CollideSegmentAndCapsule(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }
         .into()
 }
@@ -394,6 +406,7 @@ pub fn collide_chain_segment_and_circle(
     b: &Circle,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe {
         ffi::b2CollideChainSegmentAndCircle(&(*a).into(), &(*b).into(), transform_b_in_a.into())
     }
@@ -408,6 +421,7 @@ pub fn collide_chain_segment_and_capsule(
     transform_b_in_a: Transform,
     cache: &mut SimplexCache,
 ) -> LocalManifold {
+    ensure_runtime_initialized();
     unsafe {
         ffi::b2CollideChainSegmentAndCapsule(
             &(*a).into(),
@@ -520,6 +534,7 @@ pub struct DistanceOutput {
 /// Compute closest points and update the supplied simplex cache.
 #[must_use]
 pub fn shape_distance(input: DistanceInput, cache: &mut SimplexCache) -> DistanceOutput {
+    ensure_native_hooks_initialized();
     let raw = ffi::b2DistanceInput {
         proxyA: *raw_proxy(&input.proxy_a),
         proxyB: *raw_proxy(&input.proxy_b),
@@ -640,6 +655,7 @@ pub struct ToiOutput {
 /// Compute the upper bound on the fraction of the sweeps before the shapes penetrate.
 #[must_use]
 pub fn time_of_impact(input: ToiInput) -> ToiOutput {
+    ensure_runtime_initialized();
     let raw = ffi::b2TOIInput {
         proxyA: *raw_proxy(&input.proxy_a),
         proxyB: *raw_proxy(&input.proxy_b),

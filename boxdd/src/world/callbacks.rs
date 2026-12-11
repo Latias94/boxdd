@@ -44,30 +44,52 @@ struct PreSolveCallbacks {
 }
 
 /// Callback state owned by a [`World`].
-pub struct WorldCallbacks {
+pub(crate) struct WorldCallbacks {
     token: WorldToken,
     panic_slot: Arc<WorkerPanicSlot>,
     custom_filter: Option<Arc<FilterContext>>,
-    pre_solve: Option<Arc<SolveContext>>,
+    solve: Arc<SolveContext>,
     mixers: Option<MaterialRegistration>,
 }
 
-/// Callback state owned by a [`World`].
-pub type WorldCallbacksState = WorldCallbacks;
-
 impl WorldCallbacks {
     pub(crate) fn new(token: WorldToken) -> Self {
+        let panic_slot = Arc::new(WorkerPanicSlot::default());
         Self {
             token,
-            panic_slot: Arc::new(WorkerPanicSlot::default()),
+            panic_slot: Arc::clone(&panic_slot),
             custom_filter: None,
-            pre_solve: None,
+            solve: Arc::new(SolveContext {
+                token,
+                panic_slot,
+                callbacks: PreSolveCallbacks {
+                    pre_solve: None,
+                    pre_continuous: None,
+                },
+            }),
             mixers: None,
         }
     }
 
     pub(crate) fn resume_if_panicked(&self) {
         self.panic_slot.resume_if_panicked();
+    }
+
+    pub(crate) fn discard_panic(&self) {
+        let Some(payload) = self.panic_slot.take() else {
+            return;
+        };
+        // Keep the executor panic primary even if the callback payload panics in Drop.
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(secondary);
+        }
+    }
+
+    fn solve_callbacks_mut(&mut self) -> &mut PreSolveCallbacks {
+        // Only the world owns the context. Its native pointer is refreshed after each edit.
+        &mut Arc::get_mut(&mut self.solve)
+            .expect("world owns its solve context")
+            .callbacks
     }
 
     fn context<F>(&self, callbacks: F) -> Arc<CallbackContext<F>> {
@@ -107,75 +129,95 @@ impl World {
     }
 
     /// Inspect or edit a manifold before the solver uses it. Set `point_count` to zero to skip
-    /// the contact. This replaces both installed contact callbacks.
+    /// the contact. Runs on qualifying shapes with pre-solve events enabled.
     pub fn set_pre_solve_callback(
         &mut self,
         pre_solve: impl Fn(ShapeId, ShapeId, &mut Manifold) + Send + Sync + 'static,
     ) {
-        self.set_pre_solve_and_continuous_callbacks(
-            Some(pre_solve),
-            None::<fn(ShapeId, ShapeId, Position, Vec2) -> bool>,
-        );
+        assert_not_in_callback("World::set_pre_solve_callback");
+        let old = self
+            .callbacks
+            .solve_callbacks_mut()
+            .pre_solve
+            .replace(Box::new(pre_solve));
+        self.update_pre_solve_callbacks();
+        drop(old);
     }
 
-    /// Set callbacks for contacts whose shapes enable pre-solve events. The continuous callback
-    /// receives a world point and normal and returns `false` to skip the time-of-impact event.
-    /// Use an annotated `None::<fn(...)>` for an absent callback.
-    pub fn set_pre_solve_and_continuous_callbacks(
-        &mut self,
-        pre_solve: Option<impl Fn(ShapeId, ShapeId, &mut Manifold) + Send + Sync + 'static>,
-        pre_continuous: Option<
-            impl Fn(ShapeId, ShapeId, Position, Vec2) -> bool + Send + Sync + 'static,
-        >,
-    ) {
-        if pre_solve.is_none() && pre_continuous.is_none() {
-            self.clear_pre_solve_callback();
-            return;
-        }
-        assert_not_in_callback("World::set_pre_solve_and_continuous_callbacks");
-        let pre_solve_fcn: ffi::b2PreSolveCallbackFcn = pre_solve.as_ref().map(|_| solve as _);
-        let pre_continuous_fcn: ffi::b2PreContinuousCallbackFcn =
-            pre_continuous.as_ref().map(|_| continuous as _);
-        let context = self.callbacks.context(PreSolveCallbacks {
-            pre_solve: pre_solve.map(|callback| Box::new(callback) as Box<PreSolve>),
-            pre_continuous: pre_continuous.map(|callback| Box::new(callback) as Box<PreContinuous>),
-        });
-        unsafe {
-            ffi::b2World_SetPreSolveCallback(
-                self.raw(),
-                pre_solve_fcn,
-                pre_continuous_fcn,
-                Arc::as_ptr(&context).cast_mut().cast(),
-            )
-        };
-        drop(self.callbacks.pre_solve.replace(context));
-    }
-
-    /// Clear the pre-solve and pre-continuous callbacks.
+    /// Clear the pre-solve manifold callback.
     pub fn clear_pre_solve_callback(&mut self) {
         assert_not_in_callback("World::clear_pre_solve_callback");
-        unsafe { ffi::b2World_SetPreSolveCallback(self.raw(), None, None, ptr::null_mut()) };
-        drop(self.callbacks.pre_solve.take());
+        let old = self.callbacks.solve_callbacks_mut().pre_solve.take();
+        self.update_pre_solve_callbacks();
+        drop(old);
+    }
+
+    /// Inspect a continuous collision for a shape with pre-solve events enabled. The callback
+    /// receives a world point and normal. Return `false` to skip the time-of-impact response.
+    pub fn set_pre_continuous_callback(
+        &mut self,
+        pre_continuous: impl Fn(ShapeId, ShapeId, Position, Vec2) -> bool + Send + Sync + 'static,
+    ) {
+        assert_not_in_callback("World::set_pre_continuous_callback");
+        let old = self
+            .callbacks
+            .solve_callbacks_mut()
+            .pre_continuous
+            .replace(Box::new(pre_continuous));
+        self.update_pre_solve_callbacks();
+        drop(old);
+    }
+
+    /// Clear the continuous collision callback.
+    pub fn clear_pre_continuous_callback(&mut self) {
+        assert_not_in_callback("World::clear_pre_continuous_callback");
+        let old = self.callbacks.solve_callbacks_mut().pre_continuous.take();
+        self.update_pre_solve_callbacks();
+        drop(old);
+    }
+
+    fn update_pre_solve_callbacks(&mut self) {
+        let context = &self.callbacks.solve;
+        let pre_solve = context.callbacks.pre_solve.as_ref().map(|_| solve as _);
+        let pre_continuous = context
+            .callbacks
+            .pre_continuous
+            .as_ref()
+            .map(|_| continuous as _);
+        let pointer = if pre_solve.is_some() || pre_continuous.is_some() {
+            Arc::as_ptr(context).cast_mut().cast()
+        } else {
+            ptr::null_mut()
+        };
+        // SAFETY: The world owns the context and edits it only
+        // while the world is exclusively borrowed outside a step.
+        unsafe { ffi::b2World_SetPreSolveCallback(self.raw(), pre_solve, pre_continuous, pointer) };
     }
 
     /// Set the friction mixer. It receives each coefficient followed by its user material ID.
     /// A panic or an invalid coefficient falls back to Box2D's default mix for this contact.
+    /// Box2D mixes coefficients on contact creation and manifold refresh. Recycled contacts
+    /// retain the previous mix until refreshed.
     pub fn set_friction_callback(&mut self, callback: MixCallback) {
         self.configure_material_mixers(Some(callback), self.restitution_mixer());
     }
 
     /// Restore the default geometric mean for friction.
+    /// Recycled contacts retain the previous mix until refreshed.
     pub fn clear_friction_callback(&mut self) {
         self.configure_material_mixers(None, self.restitution_mixer());
     }
 
     /// Set the restitution mixer. It receives each coefficient followed by its user material ID.
     /// A panic or an invalid coefficient falls back to Box2D's default mix for this contact.
+    /// Box2D mixes coefficients on contact creation and manifold refresh. Recycled contacts
+    /// retain the previous mix until refreshed.
     pub fn set_restitution_callback(&mut self, callback: MixCallback) {
         self.configure_material_mixers(self.friction_mixer(), Some(callback));
     }
 
     /// Restore the default maximum of the two restitution coefficients.
+    /// Recycled contacts retain the previous mix until refreshed.
     pub fn clear_restitution_callback(&mut self) {
         self.configure_material_mixers(self.friction_mixer(), None);
     }

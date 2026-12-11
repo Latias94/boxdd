@@ -4,7 +4,7 @@
 //! - Creation returns compact, copyable, world-branded handles ([`BodyId`], [`ShapeId`],
 //!   [`JointId`], [`ChainId`], [`ContactId`]).
 //! - Read-only access (`world.body(id)`, spatial queries, `debug_draw`) takes `&World`, allowing
-//!   concurrent read borrows and infallible getters. Mutation takes `&mut World`.
+//!   shared borrows on the owning thread. Mutation takes `&mut World`.
 //! - Optional `double-precision` switches [`WorldScalar`] from `f32` to `f64` across both Rust
 //!   and the vendored C library while keeping [`Vec2`] and [`Transform`] local `f32`.
 

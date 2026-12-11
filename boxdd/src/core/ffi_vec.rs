@@ -2,8 +2,12 @@
 
 /// Allocate a `Vec<T>` with `capacity` elements, let `fill` write up to `capacity` items via
 /// a raw pointer, validate `0 <= written <= capacity`, and return the initialized `Vec<T>`.
+///
+/// # Safety
+/// `fill` must write only within the supplied capacity and initialize the first `written`
+/// elements with valid values of `T` before returning `written`.
 #[inline]
-pub(crate) fn collect_ffi_vec<T, F>(capacity: i32, fill: F) -> Vec<T>
+pub(crate) unsafe fn collect_ffi_vec<T, F>(capacity: i32, fill: F) -> Vec<T>
 where
     F: FnOnce(*mut T, i32) -> i32,
 {
@@ -17,7 +21,7 @@ where
         written >= 0 && (written as usize) <= cap,
         "Box2D FFI returned out-of-bounds element count {written} for capacity {capacity}"
     );
-    // SAFETY: Box2D initialized the first `written` elements of `spare_capacity_mut()`.
+    // SAFETY: The caller guarantees that `fill` initialized these elements.
     unsafe { vec.set_len(written as usize) };
     vec
 }

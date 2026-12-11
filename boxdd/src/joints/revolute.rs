@@ -1,3 +1,7 @@
+use core::f32::consts::PI;
+
+use boxdd_sys::ffi;
+
 joint_definition! {
     /// Keep both anchors together while allowing relative rotation around the pivot.
     RevoluteJointDef(b2RevoluteJointDef, b2DefaultRevoluteJointDef);
@@ -55,11 +59,19 @@ typed_joint! {
         set_spring_hertz(hertz: f32) = b2RevoluteJoint_SetSpringHertz;
         set_spring_damping_ratio(ratio: f32) = b2RevoluteJoint_SetSpringDampingRatio;
         set_max_spring_torque(torque: f32) = b2RevoluteJoint_SetMaxSpringTorque;
-        set_target_angle(angle: f32) = b2RevoluteJoint_SetTargetAngle;
         enable_limit(flag: bool) = b2RevoluteJoint_EnableLimit;
         enable_motor(flag: bool) = b2RevoluteJoint_EnableMotor;
         set_target_motor_speed(speed: f32) = b2RevoluteJoint_SetTargetMotorSpeed;
         set_max_motor_torque(torque: f32) = b2RevoluteJoint_SetMaxMotorTorque;
+    }
+}
+
+impl RevoluteJointMut<'_> {
+    /// Set a finite spring target angle in radians, clamped to `[-π, π]`.
+    pub fn set_target_angle(&mut self, angle: f32) {
+        if angle.is_finite() {
+            unsafe { ffi::b2RevoluteJoint_SetTargetAngle(self.0.raw_mut(), angle.clamp(-PI, PI)) };
+        }
     }
 }
 

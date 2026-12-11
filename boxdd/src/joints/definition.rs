@@ -9,6 +9,7 @@ macro_rules! joint_definition {
             $($(#[$field_doc:meta])* $field:ident: $ty:ident => $member:ident),* $(,)?
         }
         $(validate($value:ident) { $check:expr => $message:literal })?
+        $(prepare($prepared:ident, $operation_arg:ident) $prepare:block)?
     ) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +33,7 @@ macro_rules! joint_definition {
             }
 
             fn with_defaults(base: Option<$crate::joints::JointBase>) -> Self {
+                $crate::core::global::ensure_runtime_initialized();
                 let raw = unsafe { boxdd_sys::ffi::$default() };
                 Self {
                     base: base.unwrap_or_else(|| {
@@ -79,6 +81,12 @@ macro_rules! joint_definition {
                 if !valid_invariant {
                     return Err($crate::Error::invalid_argument(operation, $message));
                 })?
+                $(let def = {
+                    let mut $prepared = def;
+                    let $operation_arg = operation;
+                    $prepare
+                    $prepared
+                };)?
 
                 let raw = boxdd_sys::ffi::$native {
                     base,

@@ -2,7 +2,9 @@ use std::sync::OnceLock;
 
 use boxdd_sys::ffi;
 
+use crate::core::global::ensure_runtime_initialized;
 use crate::id::WorldToken;
+use crate::math::is_non_negative;
 use crate::{BodyId, ConstraintTuning, Error, Position, Result, Rot, Transform, Vec2, World};
 
 /// Common joint configuration. Frames are relative to each body's origin.
@@ -26,6 +28,7 @@ pub struct JointBase {
 
 impl Default for JointBase {
     fn default() -> Self {
+        ensure_runtime_initialized();
         Self::from_native_default(unsafe { ffi::b2DefaultFilterJointDef() }.base)
     }
 }
@@ -34,6 +37,7 @@ impl JointBase {
     /// Attach two bodies using identity local frames and Box2D's default tuning.
     #[must_use]
     pub fn new(body_a: BodyId, body_b: BodyId) -> Self {
+        ensure_runtime_initialized();
         Self::from_native(
             unsafe { ffi::b2DefaultFilterJointDef() }.base,
             body_a,
@@ -80,15 +84,13 @@ impl JointBase {
     ) -> Result<Self> {
         let operation = "JointBase::from_world_anchor_and_axis";
         let anchor = anchor.into();
-        let axis = axis.into();
-        let scale = axis.x.abs().max(axis.y.abs());
-        if !axis.is_finite() || scale == 0.0 {
+        let axis = axis.into().normalize_or_zero();
+        if axis == Vec2::ZERO {
             return Err(Error::invalid_argument(
                 operation,
                 "expected a finite nonzero axis",
             ));
         }
-        let axis = (axis / scale).normalize_or_zero();
         Self::from_world_frames(
             world,
             body_a,
@@ -258,8 +260,4 @@ fn check_bodies(
         ));
     }
     Ok((raw_a, raw_b))
-}
-
-pub(super) fn is_non_negative(value: f32) -> bool {
-    value.is_finite() && value >= 0.0
 }

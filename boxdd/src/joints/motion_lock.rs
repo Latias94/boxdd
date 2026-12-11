@@ -18,41 +18,32 @@ typed_joint! {
 }
 
 impl MotionLockJointRef<'_> {
-    /// Test a translation lock in frame A. Axis `0` is x and axis `1` is y.
-    /// Other axis indices return `false`.
+    /// Returns whether translation is locked along joint frame A's x axis.
     #[must_use]
-    pub fn is_linear_lock_enabled(&self, axis: i32) -> bool {
-        (0..=1).contains(&axis)
-            && unsafe { ffi::b2MotionLockJoint_IsLinearLockEnabled(self.0.raw(), axis) }
+    pub fn is_linear_x_locked(&self) -> bool {
+        unsafe { ffi::b2MotionLockJoint_IsLinearLockEnabled(self.0.raw(), 0) }
     }
 
+    /// Returns whether translation is locked along joint frame A's y axis.
     #[must_use]
-    pub fn lock_linear_x(&self) -> bool {
-        self.is_linear_lock_enabled(0)
-    }
-
-    #[must_use]
-    pub fn lock_linear_y(&self) -> bool {
-        self.is_linear_lock_enabled(1)
+    pub fn is_linear_y_locked(&self) -> bool {
+        unsafe { ffi::b2MotionLockJoint_IsLinearLockEnabled(self.0.raw(), 1) }
     }
 }
 
 impl MotionLockJointMut<'_> {
     forward_joint_getters! {
-        lock_linear_x() -> bool;
-        lock_linear_y() -> bool;
+        is_linear_x_locked() -> bool;
+        is_linear_y_locked() -> bool;
     }
 
-    #[must_use]
-    pub fn is_linear_lock_enabled(&self, axis: i32) -> bool {
-        self.as_ref().is_linear_lock_enabled(axis)
+    /// Enable or disable the translation lock along joint frame A's x axis.
+    pub fn lock_linear_x(&mut self, flag: bool) {
+        unsafe { ffi::b2MotionLockJoint_EnableLinearLock(self.0.raw_mut(), 0, flag) };
     }
 
-    /// Enable or disable a translation lock in frame A. Axis `0` is x and axis `1` is y.
-    /// Other axis indices are ignored.
-    pub fn enable_linear_lock(&mut self, axis: i32, flag: bool) {
-        if (0..=1).contains(&axis) {
-            unsafe { ffi::b2MotionLockJoint_EnableLinearLock(self.0.raw_mut(), axis, flag) };
-        }
+    /// Enable or disable the translation lock along joint frame A's y axis.
+    pub fn lock_linear_y(&mut self, flag: bool) {
+        unsafe { ffi::b2MotionLockJoint_EnableLinearLock(self.0.raw_mut(), 1, flag) };
     }
 }

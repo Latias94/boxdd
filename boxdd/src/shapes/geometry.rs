@@ -3,8 +3,9 @@
 
 use boxdd_sys::ffi;
 
+use crate::core::global::{ensure_native_hooks_initialized, ensure_runtime_initialized};
 use crate::error::{Error, Result};
-use crate::math::{Aabb, Rot, Transform, Vec2, WorldTransform};
+use crate::math::{Aabb, Rot, Transform, Vec2, WorldTransform, is_non_negative};
 use crate::tuning::MassData;
 
 /// Maximum number of vertices in a Box2D convex [`Polygon`], [`Hull`], or [`ShapeProxy`].
@@ -44,6 +45,7 @@ impl Circle {
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        ensure_runtime_initialized();
         let raw = ffi::b2Circle::from(*self);
         Aabb::from(unsafe { ffi::b2ComputeCircleBounds(&raw, transform.into()) })
     }
@@ -106,6 +108,7 @@ impl Capsule {
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        ensure_runtime_initialized();
         let raw = ffi::b2Capsule::from(*self);
         Aabb::from(unsafe { ffi::b2ComputeCapsuleBounds(&raw, transform.into()) })
     }
@@ -161,6 +164,7 @@ impl Segment {
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        ensure_runtime_initialized();
         let raw = ffi::b2Segment::from(*self);
         Aabb::from(unsafe { ffi::b2ComputeSegmentBounds(&raw, transform.into()) })
     }
@@ -247,10 +251,11 @@ pub struct Hull {
 impl Hull {
     /// Compute the convex hull of `points` (must yield 3..=8 valid vertices).
     pub fn compute(points: &[Vec2]) -> Result<Self> {
-        if points.len() < 3 {
+        ensure_runtime_initialized();
+        if !(3..=MAX_POLYGON_VERTICES).contains(&points.len()) {
             return Err(Error::invalid_argument(
                 "Hull::compute",
-                "at least 3 points are required",
+                "point count must be in 3..=8",
             ));
         }
         if points.iter().any(|p| !p.is_finite()) {
@@ -259,7 +264,7 @@ impl Hull {
                 "points must be finite",
             ));
         }
-        let raw_pts: Vec<ffi::b2Vec2> = points.iter().copied().map(Into::into).collect();
+        let raw_pts = Vec2::as_ffi_slice(points);
         let raw = unsafe { ffi::b2ComputeHull(raw_pts.as_ptr(), raw_pts.len() as i32) };
         if raw.count < 3 || !unsafe { ffi::b2ValidateHull(&raw) } {
             return Err(Error::invalid_argument(
@@ -272,13 +277,8 @@ impl Hull {
 
     #[inline]
     #[must_use]
-    pub fn points(&self) -> Vec<Vec2> {
-        let n = self.raw.count.clamp(0, MAX_POLYGON_VERTICES as i32) as usize;
-        self.raw.points[..n]
-            .iter()
-            .copied()
-            .map(Vec2::from)
-            .collect()
+    pub fn points(&self) -> &[Vec2] {
+        Vec2::from_ffi_slice(&self.raw.points[..self.len()])
     }
 
     #[inline]
@@ -316,47 +316,34 @@ impl Polygon {
     #[inline]
     #[must_use]
     pub fn box_(half_width: f32, half_height: f32) -> Self {
-        assert!(
-            half_width.is_finite()
-                && half_width > 0.0
-                && half_height.is_finite()
-                && half_height > 0.0,
-            "Polygon::box_ requires positive finite half-extents"
-        );
-        Self {
-            raw: unsafe { ffi::b2MakeBox(half_width, half_height) },
-        }
+        Self::rounded_box(half_width, half_height, 0.0)
     }
 
     /// Square centered at the local origin with half-extent `half_extent`.
     #[inline]
     #[must_use]
     pub fn square(half_extent: f32) -> Self {
-        assert!(
-            half_extent.is_finite() && half_extent > 0.0,
-            "Polygon::square requires positive finite half_extent"
-        );
-        Self {
-            raw: unsafe { ffi::b2MakeSquare(half_extent) },
-        }
+        Self::box_(half_extent, half_extent)
     }
 
     /// Rounded box centered at the local origin.
+    ///
+    /// # Panics
+    /// Panics if the dimensions, radius, or derived polygon geometry are invalid.
     #[inline]
     #[must_use]
     pub fn rounded_box(half_width: f32, half_height: f32, radius: f32) -> Self {
+        ensure_native_hooks_initialized();
         assert!(
             half_width.is_finite()
                 && half_width > 0.0
                 && half_height.is_finite()
                 && half_height > 0.0
-                && radius.is_finite()
-                && radius >= 0.0,
+                && is_non_negative(radius),
             "Polygon::rounded_box requires positive finite half-extents and non-negative radius"
         );
-        Self {
-            raw: unsafe { ffi::b2MakeRoundedBox(half_width, half_height, radius) },
-        }
+        let raw = unsafe { ffi::b2MakeRoundedBox(half_width, half_height, radius) };
+        Self::checked(raw, "Polygon::rounded_box").expect("invalid box geometry")
     }
 
     /// Box offset by `(center, rotation)`.
@@ -368,28 +355,13 @@ impl Polygon {
         center: impl Into<Vec2>,
         rotation: Rot,
     ) -> Self {
-        let center = center.into();
-        assert!(
-            half_width.is_finite()
-                && half_width > 0.0
-                && half_height.is_finite()
-                && half_height > 0.0
-                && center.is_finite(),
-            "Polygon::offset_box requires valid dimensions and finite center"
-        );
-        Self {
-            raw: unsafe {
-                ffi::b2MakeOffsetBox(
-                    half_width,
-                    half_height,
-                    center.into(),
-                    rotation.normalize().into(),
-                )
-            },
-        }
+        Self::offset_rounded_box(half_width, half_height, center, rotation, 0.0)
     }
 
     /// Rounded box offset by `(center, rotation)`.
+    ///
+    /// # Panics
+    /// Panics if the dimensions, transform, radius, or derived polygon geometry are invalid.
     #[inline]
     #[must_use]
     pub fn offset_rounded_box(
@@ -399,6 +371,7 @@ impl Polygon {
         rotation: Rot,
         radius: f32,
     ) -> Self {
+        ensure_native_hooks_initialized();
         let center = center.into();
         assert!(
             half_width.is_finite()
@@ -406,34 +379,35 @@ impl Polygon {
                 && half_height.is_finite()
                 && half_height > 0.0
                 && center.is_finite()
-                && radius.is_finite()
-                && radius >= 0.0,
+                && rotation.is_finite()
+                && is_non_negative(radius),
             "Polygon::offset_rounded_box requires valid dimensions"
         );
-        Self {
-            raw: unsafe {
-                ffi::b2MakeOffsetRoundedBox(
-                    half_width,
-                    half_height,
-                    center.into(),
-                    rotation.normalize().into(),
-                    radius,
-                )
-            },
-        }
+        let raw = unsafe {
+            ffi::b2MakeOffsetRoundedBox(
+                half_width,
+                half_height,
+                center.into(),
+                rotation.normalize().into(),
+                radius,
+            )
+        };
+        Self::checked(raw, "Polygon::offset_rounded_box").expect("invalid offset box geometry")
     }
 
     /// Build a convex polygon directly from a validated [`Hull`] with optional rounding `radius`.
     pub fn from_hull(hull: &Hull, radius: f32) -> Result<Self> {
-        if !radius.is_finite() || radius < 0.0 {
+        const OPERATION: &str = "Polygon::from_hull";
+        if !is_non_negative(radius) || !valid_polygon_edges_and_area(hull.points()) {
             return Err(Error::invalid_argument(
-                "Polygon::from_hull",
-                "radius must be finite and non-negative",
+                OPERATION,
+                "invalid hull geometry or radius",
             ));
         }
-        Ok(Self {
-            raw: unsafe { ffi::b2MakePolygon(hull.as_raw(), radius) },
-        })
+        Self::checked(
+            unsafe { ffi::b2MakePolygon(hull.as_raw(), radius) },
+            OPERATION,
+        )
     }
 
     /// Build a convex polygon from arbitrary local points by computing their convex hull.
@@ -449,53 +423,58 @@ impl Polygon {
         rotation: Rot,
         radius: f32,
     ) -> Result<Self> {
+        const OPERATION: &str = "Polygon::from_offset_hull";
         let position = position.into();
-        if !position.is_finite() || !radius.is_finite() || radius < 0.0 {
+        if !position.is_finite() || !rotation.is_finite() || !is_non_negative(radius) {
             return Err(Error::invalid_argument(
-                "Polygon::from_offset_hull",
-                "position and radius must be valid",
+                OPERATION,
+                "invalid position, rotation, or radius",
             ));
         }
         let rot = rotation.normalize();
-        let raw = if radius > 0.0 {
-            unsafe {
-                ffi::b2MakeOffsetRoundedPolygon(hull.as_raw(), position.into(), rot.into(), radius)
-            }
-        } else {
-            unsafe { ffi::b2MakeOffsetPolygon(hull.as_raw(), position.into(), rot.into()) }
+        let transform = Transform::new(position, rot);
+        let mut vertices = [Vec2::ZERO; MAX_POLYGON_VERTICES];
+        for (vertex, &point) in vertices.iter_mut().zip(hull.points()) {
+            *vertex = transform.transform_point(point);
+        }
+        // The native constructor asserts on collapsed edges or area after transforming.
+        if !valid_polygon_edges_and_area(&vertices[..hull.len()]) {
+            return Err(Error::invalid_argument(
+                OPERATION,
+                "invalid offset hull geometry",
+            ));
+        }
+        let raw = unsafe {
+            ffi::b2MakeOffsetRoundedPolygon(hull.as_raw(), position.into(), rot.into(), radius)
         };
-        Ok(Self { raw })
+        Self::checked(raw, OPERATION)
     }
 
     /// Return a transformed copy of this polygon.
     #[inline]
     #[must_use]
     pub fn transformed(&self, transform: Transform) -> Self {
-        Self {
-            raw: unsafe { ffi::b2TransformPolygon(transform.into(), &self.raw) },
-        }
+        assert!(
+            transform.p.is_finite() && transform.q.is_finite(),
+            "invalid polygon transform"
+        );
+        let transform = Transform::new(transform.p, transform.q.normalize());
+        let raw = unsafe { ffi::b2TransformPolygon(transform.into(), &self.raw) };
+        Self::checked(raw, "Polygon::transformed").expect("invalid transformed polygon geometry")
     }
 
     #[inline]
     #[must_use]
-    pub fn vertices(&self) -> Vec<Vec2> {
+    pub fn vertices(&self) -> &[Vec2] {
         let n = self.raw.count.clamp(0, MAX_POLYGON_VERTICES as i32) as usize;
-        self.raw.vertices[..n]
-            .iter()
-            .copied()
-            .map(Vec2::from)
-            .collect()
+        Vec2::from_ffi_slice(&self.raw.vertices[..n])
     }
 
     #[inline]
     #[must_use]
-    pub fn normals(&self) -> Vec<Vec2> {
+    pub fn normals(&self) -> &[Vec2] {
         let n = self.raw.count.clamp(0, MAX_POLYGON_VERTICES as i32) as usize;
-        self.raw.normals[..n]
-            .iter()
-            .copied()
-            .map(Vec2::from)
-            .collect()
+        Vec2::from_ffi_slice(&self.raw.normals[..n])
     }
 
     #[inline]
@@ -519,19 +498,67 @@ impl Polygon {
     #[inline]
     #[must_use]
     pub fn test_point(&self, local_point: impl Into<Vec2>) -> bool {
+        ensure_native_hooks_initialized();
         unsafe { ffi::b2PointInPolygon(&self.raw, local_point.into().into()) }
     }
 
     #[inline]
     #[must_use]
     pub fn compute_bounds(&self, transform: WorldTransform) -> Aabb {
+        ensure_runtime_initialized();
         Aabb::from(unsafe { ffi::b2ComputePolygonBounds(&self.raw, transform.into()) })
     }
 
     #[inline]
     #[must_use]
     pub fn compute_mass(&self, density: f32) -> MassData {
+        ensure_native_hooks_initialized();
         MassData::from(unsafe { ffi::b2ComputePolygonMass(&self.raw, density) })
+    }
+
+    fn checked(raw: ffi::b2Polygon, operation: &'static str) -> Result<Self> {
+        let polygon = Self { raw };
+        if !polygon.is_valid() {
+            return Err(Error::invalid_argument(
+                operation,
+                "invalid polygon geometry",
+            ));
+        }
+        Ok(polygon)
+    }
+
+    pub(super) fn is_valid(&self) -> bool {
+        (3..=MAX_POLYGON_VERTICES).contains(&self.vertex_count())
+            && is_non_negative(self.radius())
+            && self.centroid().is_finite()
+            && self.normals().iter().all(|normal| normal.is_finite())
+            && valid_polygon_edges_and_area(self.vertices())
+            && self.valid_rounded_geometry()
+    }
+
+    fn valid_rounded_geometry(&self) -> bool {
+        if self.radius() == 0.0 {
+            return true;
+        }
+
+        // Box2D approximates rounded mass by expanding vertices along their normal bisectors.
+        let offset = 1.412 * self.radius();
+        let vertices = self.vertices();
+        let normals = self.normals();
+        let mut expanded = [Vec2::ZERO; MAX_POLYGON_VERTICES];
+        let mut previous = normals[normals.len() - 1];
+        for ((&vertex, &normal), output) in vertices.iter().zip(normals).zip(&mut expanded) {
+            let mid = previous + normal;
+            let length_squared = mid.length_squared();
+            let unit = if length_squared > 1000.0 * f32::MIN_POSITIVE {
+                mid * length_squared.sqrt().recip()
+            } else {
+                Vec2::ZERO
+            };
+            *output = vertex + unit * offset;
+            previous = normal;
+        }
+        valid_polygon_edges_and_area(&expanded[..vertices.len()])
     }
 
     #[inline]
@@ -543,6 +570,29 @@ impl Polygon {
     pub(crate) const fn as_raw(&self) -> &ffi::b2Polygon {
         &self.raw
     }
+}
+
+fn valid_polygon_edges_and_area(vertices: &[Vec2]) -> bool {
+    if vertices.len() < 3 || vertices.iter().any(|vertex| !vertex.is_finite()) {
+        return false;
+    }
+    let edges = vertices.iter().zip(vertices.iter().cycle().skip(1));
+    if !edges
+        .map(|(&a, &b)| (b - a).length_squared())
+        .all(|length_squared| {
+            length_squared.is_finite() && length_squared > f32::EPSILON * f32::EPSILON
+        })
+    {
+        return false;
+    }
+
+    // Use the same f32 triangle fan and minimum area as Box2D's centroid and mass routines.
+    let origin = vertices[0];
+    let area: f32 = vertices[1..]
+        .windows(2)
+        .map(|pair| 0.5 * (pair[0] - origin).cross(pair[1] - origin))
+        .sum();
+    area.is_finite() && area > f32::EPSILON
 }
 
 impl From<Polygon> for ffi::b2Polygon {
@@ -560,23 +610,42 @@ pub struct ShapeProxy {
 
 impl ShapeProxy {
     pub fn new(points: &[Vec2], radius: f32) -> Result<Self> {
+        Self::with_points(points, radius, |point| point, "ShapeProxy::new")
+    }
+
+    fn with_points(
+        points: &[Vec2],
+        radius: f32,
+        transform: impl Fn(Vec2) -> Vec2,
+        operation: &'static str,
+    ) -> Result<Self> {
         if points.is_empty() || points.len() > MAX_POLYGON_VERTICES {
             return Err(Error::invalid_argument(
-                "ShapeProxy::new",
+                operation,
                 "point count must be in 1..=8",
             ));
         }
-        if !radius.is_finite() || radius < 0.0 || points.iter().any(|p| !p.is_finite()) {
+        if !is_non_negative(radius) {
             return Err(Error::invalid_argument(
-                "ShapeProxy::new",
-                "points and radius must be finite and valid",
+                operation,
+                "radius must be finite and non-negative",
             ));
         }
-        let mut raw_pts = [ffi::b2Vec2 { x: 0.0, y: 0.0 }; MAX_POLYGON_VERTICES];
-        for (dst, &src) in raw_pts.iter_mut().zip(points) {
-            *dst = src.into();
+        let mut raw = ffi::b2ShapeProxy {
+            points: [ffi::b2Vec2 { x: 0.0, y: 0.0 }; MAX_POLYGON_VERTICES],
+            count: points.len() as i32,
+            radius,
+        };
+        for (dst, &point) in raw.points.iter_mut().zip(points) {
+            let point = transform(point);
+            if !point.is_finite() {
+                return Err(Error::invalid_argument(
+                    operation,
+                    "proxy points must be finite",
+                ));
+            }
+            *dst = point.into();
         }
-        let raw = unsafe { ffi::b2MakeProxy(raw_pts.as_ptr(), points.len() as i32, radius) };
         Ok(Self { raw })
     }
 
@@ -586,37 +655,21 @@ impl ShapeProxy {
         position: impl Into<Vec2>,
         rotation: Rot,
     ) -> Result<Self> {
+        const OPERATION: &str = "ShapeProxy::offset";
         let position = position.into();
-        if points.is_empty() || points.len() > MAX_POLYGON_VERTICES {
+        if !position.is_finite() || !rotation.is_finite() {
             return Err(Error::invalid_argument(
-                "ShapeProxy::offset",
-                "point count must be in 1..=8",
+                OPERATION,
+                "position and rotation must be finite",
             ));
         }
-        if !radius.is_finite()
-            || radius < 0.0
-            || !position.is_finite()
-            || points.iter().any(|p| !p.is_finite())
-        {
-            return Err(Error::invalid_argument(
-                "ShapeProxy::offset",
-                "points, position, and radius must be finite and valid",
-            ));
-        }
-        let mut raw_pts = [ffi::b2Vec2 { x: 0.0, y: 0.0 }; MAX_POLYGON_VERTICES];
-        for (dst, &src) in raw_pts.iter_mut().zip(points) {
-            *dst = src.into();
-        }
-        let raw = unsafe {
-            ffi::b2MakeOffsetProxy(
-                raw_pts.as_ptr(),
-                points.len() as i32,
-                radius,
-                position.into(),
-                rotation.normalize().into(),
-            )
-        };
-        Ok(Self { raw })
+        let transform = Transform::new(position, rotation.normalize());
+        Self::with_points(
+            points,
+            radius,
+            |point| transform.transform_point(point),
+            OPERATION,
+        )
     }
 
     #[inline]
@@ -640,25 +693,13 @@ impl ShapeProxy {
     #[inline]
     #[must_use]
     pub fn from_polygon(polygon: &Polygon) -> Self {
-        let raw = unsafe {
-            ffi::b2MakeProxy(
-                polygon.raw.vertices.as_ptr(),
-                polygon.raw.count,
-                polygon.raw.radius,
-            )
-        };
-        Self { raw }
+        Self::new(polygon.vertices(), polygon.radius()).expect("valid polygon proxy")
     }
 
     #[inline]
     #[must_use]
-    pub fn points(&self) -> Vec<Vec2> {
-        let n = self.raw.count.clamp(0, MAX_POLYGON_VERTICES as i32) as usize;
-        self.raw.points[..n]
-            .iter()
-            .copied()
-            .map(Vec2::from)
-            .collect()
+    pub fn points(&self) -> &[Vec2] {
+        Vec2::from_ffi_slice(&self.raw.points[..self.raw.count as usize])
     }
 
     #[inline]
@@ -677,5 +718,44 @@ impl From<ShapeProxy> for ffi::b2ShapeProxy {
     #[inline]
     fn from(p: ShapeProxy) -> Self {
         p.raw
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxies_preserve_active_points_and_zero_the_unused_tail() {
+        let polygon = Polygon::square(0.5);
+        let proxy = ShapeProxy::from_polygon(&polygon);
+        assert_eq!(proxy.points(), polygon.vertices());
+
+        let offset =
+            ShapeProxy::offset(&[Vec2::X], 0.25, [3.0, 2.0], Rot::from_cos_sin(0.0, 1.0e30))
+                .unwrap();
+        assert_eq!(offset.points(), &[Vec2::new(3.0, 3.0)]);
+        assert_eq!(offset.radius(), 0.25);
+        for proxy in [proxy, offset, ShapeProxy::new(&[Vec2::Y], 0.0).unwrap()] {
+            let raw = ffi::b2ShapeProxy::from(proxy);
+            assert!(
+                raw.points[raw.count as usize..]
+                    .iter()
+                    .all(|p| p.x == 0.0 && p.y == 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn polygon_rejects_degenerate_derived_geometry() {
+        let hull = Hull::compute(&[Vec2::ZERO, Vec2::X, Vec2::Y]).unwrap();
+        assert!(matches!(
+            Polygon::from_offset_hull(&hull, [1.0e9, 1.0e9], Rot::IDENTITY, 0.0),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            Polygon::from_hull(&hull, f32::MAX),
+            Err(Error::InvalidArgument { .. })
+        ));
     }
 }
