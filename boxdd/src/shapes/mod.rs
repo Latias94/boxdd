@@ -1,15 +1,18 @@
-//! Shape geometry, shape definitions, chains, chain builder, and borrowed handles.
-//!
-//! `geometry` and `ShapeType` are locked in Wave 1A; runtime shapes, definitions, chains, and
-//! chain builder are implemented by Wave 1B Worker 1.
+//! Shape geometry, definitions, chains, and borrowed handles.
 
+mod chain;
+mod def;
 pub mod geometry;
+mod runtime;
 
 use boxdd_sys::ffi;
 
-pub use geometry::{
-    Capsule, ChainSegment, Circle, Hull, MAX_POLYGON_VERTICES, Polygon, Segment, ShapeProxy,
+pub use chain::{
+    ChainBuildResult, ChainDef, ChainLoop, ChainMut, ChainRef, ChainStatus, compute_chains,
 };
+pub use def::ShapeDef;
+pub use geometry::*;
+pub use runtime::{ShapeMut, ShapeRef, WorldCastOutput};
 
 /// Geometric kind of a Box2D shape.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
