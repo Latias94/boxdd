@@ -4,7 +4,8 @@ use bevy_boxdd::{
     prelude::*,
 };
 use bevy_ecs::prelude::*;
-use bevy_math::{Vec2, bounding::Aabb2d};
+use bevy_math::Vec2;
+use bevy_shape::Aabb2d;
 use bevy_transform::components::Transform;
 
 fn step(app: &mut App, count: usize) {

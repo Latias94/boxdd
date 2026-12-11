@@ -31,6 +31,7 @@ boxdd.workspace = true
 bevy_app.workspace = true
 bevy_ecs.workspace = true
 bevy_math.workspace = true
+bevy_shape.workspace = true
 bevy_time.workspace = true
 bevy_transform.workspace = true
 bevy_gizmos = { workspace = true, optional = true }
