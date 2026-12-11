@@ -1,3 +1,7 @@
-//! Rigid body definitions and borrowed handles (`BodyRef`, `BodyMut`).
-//!
-//! Stub filled in by Wave 1B Worker 1.
+//! Rigid body definitions and borrowed handles.
+
+mod def;
+mod runtime;
+
+pub use def::{BodyDef, BodyType};
+pub use runtime::{BodyMut, BodyRef};

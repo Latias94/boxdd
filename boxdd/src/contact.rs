@@ -1,11 +1,10 @@
 //! Contact manifolds and runtime contact data.
-//!
-//! Manifold value types are locked in Wave 1A; runtime `ContactData` and `World` contact queries
-//! are fleshed out by Wave 1B Worker 1.
 
 use boxdd_sys::ffi;
 
+use crate::id::{ContactId, ShapeId};
 use crate::math::Vec2;
+use crate::world::World;
 
 /// Maximum number of contact points in a 2D Box2D manifold.
 pub const MAX_MANIFOLD_POINTS: usize = 2;
@@ -164,5 +163,36 @@ impl From<ffi::b2LocalManifold> for LocalManifold {
             ],
             point_count: raw.pointCount.clamp(0, MAX_MANIFOLD_POINTS as i32) as usize,
         }
+    }
+}
+
+/// Snapshot of a contact between two shapes. The normal points from shape A to shape B.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ContactData {
+    pub contact_id: ContactId,
+    pub shape_a: ShapeId,
+    pub shape_b: ShapeId,
+    pub manifold: Manifold,
+}
+
+impl ContactData {
+    pub(crate) fn from_raw(world: &World, raw: ffi::b2ContactData) -> Self {
+        Self {
+            contact_id: world.wrap_contact(raw.contactId),
+            shape_a: world.wrap_shape(raw.shapeIdA),
+            shape_b: world.wrap_shape(raw.shapeIdB),
+            manifold: raw.manifold.into(),
+        }
+    }
+}
+
+impl World {
+    /// Copy a live contact's data. It may currently have no touching points.
+    #[must_use]
+    pub fn contact_data(&self, id: ContactId) -> Option<ContactData> {
+        let raw = self.check_contact(id).ok()?;
+        Some(ContactData::from_raw(self, unsafe {
+            ffi::b2Contact_GetData(raw)
+        }))
     }
 }
