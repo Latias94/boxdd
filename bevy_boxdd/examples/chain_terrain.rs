@@ -17,7 +17,8 @@ fn main() {
         .map(|friction| SurfaceMaterial::default().friction(friction))
         .to_vec();
     let ground = app.world_mut().spawn((RigidBody::Static, terrain)).id();
-    let (status, loops) = ChainCollider::from_polygons(&[Polygon::square(1.0)], 0.01);
+    let (status, loops) = ChainCollider::from_polygons(&[Polygon::square(1.0)], 0.01)
+        .expect("valid terrain polygon and weld tolerance");
     for chain in loops {
         app.world_mut()
             .spawn((RigidBody::Static, chain, Transform::from_xyz(8.0, 0.0, 0.0)));

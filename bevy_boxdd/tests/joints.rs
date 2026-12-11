@@ -3,7 +3,11 @@ use bevy_boxdd::{
     boxdd::{self, JointId, JointType},
     prelude::*,
 };
-use bevy_ecs::{component::Mutable, prelude::*};
+use bevy_ecs::{
+    component::Mutable,
+    entity::{EntityCloner, EntityHashMap},
+    prelude::*,
+};
 use bevy_math::Vec2;
 use bevy_transform::components::Transform;
 
@@ -248,7 +252,7 @@ fn all_joint_types_create_and_apply_tuning_in_place() {
         },
         |world, id| {
             let joint = world.motion_lock_joint(id).unwrap();
-            assert!(joint.lock_linear_x() && joint.lock_linear_y());
+            assert!(joint.is_linear_x_locked() && joint.is_linear_y_locked());
         },
     );
 }
@@ -276,9 +280,11 @@ fn joints_wait_for_endpoints_and_replace_only_when_the_binding_changes() {
     let id = physics_world
         .entity_joint(joint, JointType::Distance)
         .unwrap();
-    let config = JointConfig::at_world_anchor(physics_world, a, b, Vec2::X, Vec2::Y).unwrap();
+    let world = physics_world.world();
+    let config = JointConfig::at_world_anchor(&world, a, b, Vec2::X, Vec2::Y).unwrap();
     assert_eq!(config.frame_a.anchor, Vec2::X);
     assert!((config.frame_a.angle - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+    drop(world);
     app.world_mut().entity_mut(b).remove::<RigidBody>();
     assert!(
         physics(&app)
@@ -309,4 +315,107 @@ fn joints_wait_for_endpoints_and_replace_only_when_the_binding_changes() {
         world.joint(latest).unwrap().body_a(),
         physics_world.entity_body(c).unwrap()
     );
+}
+
+#[test]
+fn invalid_joint_edits_leave_native_settings_and_applied_values_intact() {
+    let mut app = scene();
+    let a = app.world_mut().spawn(RigidBody::Static).id();
+    let b = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let original = RevoluteJoint {
+        enable_spring: true,
+        spring_hertz: 2.0,
+        spring_damping_ratio: 0.5,
+        enable_limit: true,
+        lower_angle: -0.5,
+        upper_angle: 0.5,
+        max_motor_torque: 4.0,
+        ..RevoluteJoint::new(a, b)
+    };
+    let entity = app.world_mut().spawn(original).id();
+    step(&mut app);
+    let id = physics(&app)
+        .entity_joint(entity, JointType::Revolute)
+        .unwrap();
+    let mut updated = original;
+    updated.config.frame_a.anchor = Vec2::X;
+    updated.config.force_threshold = 3.0;
+    updated.spring_hertz = 6.0;
+    updated.target_motor_speed = -2.0;
+    for invalid in [
+        RevoluteJoint {
+            lower_angle: 1.0,
+            ..updated
+        },
+        RevoluteJoint {
+            max_motor_torque: -1.0,
+            ..updated
+        },
+        RevoluteJoint {
+            spring_damping_ratio: f32::NAN,
+            ..updated
+        },
+        RevoluteJoint {
+            spring_hertz: -1.0,
+            ..updated
+        },
+    ] {
+        app.world_mut().entity_mut(entity).insert(invalid);
+        step(&mut app);
+        let world = physics(&app).world();
+        let joint = world.revolute_joint(id).unwrap();
+        let base = world.joint(id).unwrap();
+        assert_eq!(base.local_frame_a().p, boxdd::Vec2::ZERO);
+        assert_eq!(base.force_threshold(), original.config.force_threshold);
+        assert_eq!(joint.spring_hertz(), original.spring_hertz);
+        assert_eq!(joint.spring_damping_ratio(), original.spring_damping_ratio);
+        assert_eq!(joint.max_motor_torque(), original.max_motor_torque);
+        assert_eq!(joint.target_motor_speed(), original.target_motor_speed);
+        assert_eq!(joint.limits(), (original.lower_angle, original.upper_angle));
+    }
+    app.world_mut().entity_mut(entity).insert(updated);
+    step(&mut app);
+    let world = physics(&app).world();
+    assert_eq!(world.entity_joint(entity, JointType::Revolute), Some(id));
+    assert_eq!(world.joint(id).unwrap().local_frame_a().p, boxdd::Vec2::X);
+    assert_eq!(
+        world.joint(id).unwrap().force_threshold(),
+        updated.config.force_threshold
+    );
+    assert_eq!(
+        world.revolute_joint(id).unwrap().spring_hertz(),
+        updated.spring_hertz
+    );
+    assert_eq!(
+        world.revolute_joint(id).unwrap().target_motor_speed(),
+        updated.target_motor_speed
+    );
+}
+
+#[test]
+fn cloning_a_joint_remaps_both_body_entities() {
+    let mut app = scene();
+    let world = app.world_mut();
+    let a = world.spawn(RigidBody::Static).id();
+    let b = world.spawn(RigidBody::Dynamic).id();
+    let source = world.spawn(WeldJoint::new(a, b)).id();
+    let a_clone = world.spawn_empty().id();
+    let b_clone = world.spawn_empty().id();
+    let joint_clone = world.spawn_empty().id();
+    let mut map: EntityHashMap<_> = [(a, a_clone), (b, b_clone), (source, joint_clone)]
+        .into_iter()
+        .collect();
+    let mut cloner = EntityCloner::build_opt_out(world).finish();
+    for entity in [a, b, source] {
+        cloner.clone_entity_mapped(world, entity, &mut map);
+    }
+    let config = world.get::<WeldJoint>(joint_clone).unwrap().config;
+    assert_eq!((config.body_a, config.body_b), (a_clone, b_clone));
+    step(&mut app);
+    let world = physics(&app).world();
+    let joint = world
+        .joint(world.entity_joint(joint_clone, JointType::Weld).unwrap())
+        .unwrap();
+    assert_eq!(world.body_entity(joint.body_a()), Some(a_clone));
+    assert_eq!(world.body_entity(joint.body_b()), Some(b_clone));
 }

@@ -15,19 +15,18 @@ fn main() {
     app.world_mut().run_schedule(FixedUpdate);
 
     let physics = app.world().resource::<BoxddPhysicsWorld>();
+    let world = physics.world();
     let origin = Vec2::new(-3.0, 0.0);
     let translation = Vec2::new(6.0, 0.0);
     let filter = QueryFilter::default();
-    let hit = physics
-        .cast_ray_closest(origin, translation, filter)
-        .unwrap();
+    let hit = world.cast_ray_closest(origin, translation, filter).unwrap();
     assert_eq!(hit.entity, Some(wall));
-    let bounds = physics.overlap_aabb(Aabb2d::new(Vec2::ZERO, Vec2::ONE), filter);
+    let bounds = world.overlap_aabb(Aabb2d::new(Vec2::ZERO, Vec2::ONE), filter);
     let proxy = ShapeProxy::from_circle(&Circle::unit(0.2));
-    let sweep = physics.cast_shape(origin, &proxy, translation, filter);
+    let sweep = world.cast_shape(origin, &proxy, translation, filter);
     let mover = Capsule::new([0.0, -0.5], [0.0, 0.5], 0.25);
-    let allowed = physics.cast_mover(origin, &mover, translation, filter);
-    let draw = physics.debug_draw_collect(DebugDrawOptions::default());
+    let allowed = world.cast_mover(origin, &mover, translation, filter);
+    let draw = world.debug_draw_collect(DebugDrawOptions::default());
     println!(
         "Ray hit {:?}, {} overlaps, {} sweep hits, mover fraction {allowed:.2}, {} debug commands",
         hit.point,

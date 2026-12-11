@@ -6,7 +6,7 @@ use bevy_transform::components::Transform;
 use boxdd::{Aabb, Capsule, DebugDrawCmd, ExplosionDef, ShapeId, ShapeProxy};
 
 use crate::{
-    BoxddPhysicsWorld,
+    BoxddPhysicsWorld, BoxddWorldRead,
     math::{bevy, native, pose, project},
 };
 
@@ -122,8 +122,98 @@ impl BoxddPhysicsWorld {
         translation: Vec2,
         filter: QueryFilter,
     ) -> Option<BoxddCastHit> {
+        self.world().cast_ray_closest(origin, translation, filter)
+    }
+
+    /// All hits in Box2D traversal order.
+    pub fn cast_ray_all(
+        &self,
+        origin: Vec2,
+        translation: Vec2,
+        filter: QueryFilter,
+    ) -> Vec<BoxddCastHit> {
+        self.world().cast_ray_all(origin, translation, filter)
+    }
+
+    /// Broad-phase overlaps with a Bevy-local AABB.
+    pub fn overlap_aabb(&self, bounds: Aabb2d, filter: QueryFilter) -> Vec<ShapeId> {
+        self.world().overlap_aabb(bounds, filter)
+    }
+
+    /// Exact overlaps with a proxy whose vertices are relative to `origin`.
+    pub fn overlap_shape(
+        &self,
+        origin: Vec2,
+        proxy: &ShapeProxy,
+        filter: QueryFilter,
+    ) -> Vec<ShapeId> {
+        self.world().overlap_shape(origin, proxy, filter)
+    }
+
+    /// Sweep an origin-relative proxy and collect hits in traversal order.
+    pub fn cast_shape(
+        &self,
+        origin: Vec2,
+        proxy: &ShapeProxy,
+        translation: Vec2,
+        filter: QueryFilter,
+    ) -> Vec<BoxddCastHit> {
+        self.world().cast_shape(origin, proxy, translation, filter)
+    }
+
+    /// Returns the fraction of `translation` allowed for the origin-relative capsule.
+    ///
+    /// # Panics
+    ///
+    /// `capsule.radius` must be finite and strictly greater than `2.0 * linear_slop`, where
+    /// `linear_slop` is `0.005 * boxdd::length_units_per_meter()`. See also [`Self::world`].
+    pub fn cast_mover(
+        &self,
+        origin: Vec2,
+        capsule: &Capsule,
+        translation: Vec2,
+        filter: QueryFilter,
+    ) -> f32 {
+        self.world()
+            .cast_mover(origin, capsule, translation, filter)
+    }
+
+    pub fn collide_mover(
+        &self,
+        origin: Vec2,
+        capsule: &Capsule,
+        filter: QueryFilter,
+    ) -> Vec<BoxddMoverHit> {
+        self.world().collide_mover(origin, capsule, filter)
+    }
+
+    pub fn explode(&mut self, explosion: BoxddExplosion) {
+        let def = ExplosionDef {
+            position: self.to_world(explosion.position),
+            radius: explosion.radius,
+            falloff: explosion.falloff,
+            impulse_per_length: explosion.impulse_per_length,
+            mask_bits: explosion.mask_bits,
+        };
+        self.parts_mut().0.explode(&def);
+    }
+
+    /// Collect diagnostic geometry. Optional culling bounds in `options` are Box2D broad-phase
+    /// bounds, as in the native debug-draw API.
+    pub fn debug_draw_collect(&self, options: DebugDrawOptions) -> Vec<BoxddDebugDrawCommand> {
+        self.world().debug_draw_collect(options)
+    }
+}
+
+impl BoxddWorldRead<'_> {
+    pub fn cast_ray_closest(
+        &self,
+        origin: Vec2,
+        translation: Vec2,
+        filter: QueryFilter,
+    ) -> Option<BoxddCastHit> {
         let hit =
-            self.world()
+            self.raw()
                 .cast_ray_closest(self.to_world(origin), native(translation), filter)?;
         Some(self.cast_hit(hit.shape_id, hit.point, hit.normal, hit.fraction))
     }
@@ -135,7 +225,7 @@ impl BoxddPhysicsWorld {
         translation: Vec2,
         filter: QueryFilter,
     ) -> Vec<BoxddCastHit> {
-        self.world()
+        self.raw()
             .cast_ray_all(self.to_world(origin), native(translation), filter)
             .into_iter()
             .map(|hit| self.cast_hit(hit.shape_id, hit.point, hit.normal, hit.fraction))
@@ -144,8 +234,8 @@ impl BoxddPhysicsWorld {
 
     /// Broad-phase overlaps with a Bevy-local AABB.
     pub fn overlap_aabb(&self, bounds: Aabb2d, filter: QueryFilter) -> Vec<ShapeId> {
-        self.world()
-            .overlap_aabb_all(self.origin, native_aabb(bounds), filter)
+        self.raw()
+            .overlap_aabb_all(self.physics.origin, native_aabb(bounds), filter)
     }
 
     /// Exact overlaps with a proxy whose vertices are relative to `origin`.
@@ -155,7 +245,7 @@ impl BoxddPhysicsWorld {
         proxy: &ShapeProxy,
         filter: QueryFilter,
     ) -> Vec<ShapeId> {
-        self.world()
+        self.raw()
             .overlap_shape_all(self.to_world(origin), proxy, filter)
     }
 
@@ -167,7 +257,7 @@ impl BoxddPhysicsWorld {
         translation: Vec2,
         filter: QueryFilter,
     ) -> Vec<BoxddCastHit> {
-        self.world()
+        self.raw()
             .cast_shape_all(self.to_world(origin), proxy, native(translation), filter)
             .into_iter()
             .map(|hit| self.cast_hit(hit.shape_id, hit.point, hit.normal, hit.fraction))
@@ -175,6 +265,11 @@ impl BoxddPhysicsWorld {
     }
 
     /// Returns the fraction of `translation` allowed for the origin-relative capsule.
+    ///
+    /// # Panics
+    ///
+    /// `capsule.radius` must be finite and strictly greater than `2.0 * linear_slop`, where
+    /// `linear_slop` is `0.005 * boxdd::length_units_per_meter()`.
     pub fn cast_mover(
         &self,
         origin: Vec2,
@@ -182,7 +277,7 @@ impl BoxddPhysicsWorld {
         translation: Vec2,
         filter: QueryFilter,
     ) -> f32 {
-        self.world()
+        self.raw()
             .cast_mover(self.to_world(origin), capsule, native(translation), filter)
     }
 
@@ -193,7 +288,7 @@ impl BoxddPhysicsWorld {
         filter: QueryFilter,
     ) -> Vec<BoxddMoverHit> {
         let mut hits = Vec::new();
-        self.world().collide_mover(
+        self.raw().collide_mover(
             self.to_world(origin),
             capsule,
             filter,
@@ -213,21 +308,10 @@ impl BoxddPhysicsWorld {
         hits
     }
 
-    pub fn explode(&mut self, explosion: BoxddExplosion) {
-        let def = ExplosionDef {
-            position: self.to_world(explosion.position),
-            radius: explosion.radius,
-            falloff: explosion.falloff,
-            impulse_per_length: explosion.impulse_per_length,
-            mask_bits: explosion.mask_bits,
-        };
-        self.parts_mut().0.explode(&def);
-    }
-
     /// Collect diagnostic geometry. Optional culling bounds in `options` are Box2D broad-phase
     /// bounds, as in the native debug-draw API.
     pub fn debug_draw_collect(&self, options: DebugDrawOptions) -> Vec<BoxddDebugDrawCommand> {
-        let commands = self.world().debug_draw_collect(options);
+        let commands = self.raw().debug_draw_collect(options);
         commands
             .into_iter()
             .map(|command| self.debug_command(command))
@@ -252,13 +336,14 @@ impl BoxddPhysicsWorld {
 
     fn debug_command(&self, command: DebugDrawCmd) -> BoxddDebugDrawCommand {
         use BoxddDebugDrawCommand as Draw;
+        let origin = self.physics.origin;
         match command {
             DebugDrawCmd::Polygon {
                 transform,
                 vertices,
                 color,
             } => Draw::Polygon {
-                transform: pose(transform, self.origin),
+                transform: pose(transform, origin),
                 vertices: vertices.into_iter().map(bevy).collect(),
                 color,
             },
@@ -268,7 +353,7 @@ impl BoxddPhysicsWorld {
                 radius,
                 color,
             } => Draw::SolidPolygon {
-                transform: pose(transform, self.origin),
+                transform: pose(transform, origin),
                 vertices: vertices.into_iter().map(bevy).collect(),
                 radius,
                 color,
@@ -288,7 +373,7 @@ impl BoxddPhysicsWorld {
                 radius,
                 color,
             } => Draw::SolidCircle {
-                transform: pose(transform, self.origin),
+                transform: pose(transform, origin),
                 center: bevy(center),
                 radius,
                 color,
@@ -309,7 +394,7 @@ impl BoxddPhysicsWorld {
                 end: self.to_local(p2),
                 color,
             },
-            DebugDrawCmd::Transform(transform) => Draw::Transform(pose(transform, self.origin)),
+            DebugDrawCmd::Transform(transform) => Draw::Transform(pose(transform, origin)),
             DebugDrawCmd::Point {
                 position,
                 size,
@@ -330,8 +415,8 @@ impl BoxddPhysicsWorld {
             },
             DebugDrawCmd::Bounds { bounds, color } => Draw::Bounds {
                 bounds: Aabb2d {
-                    min: project(bounds.lower.into(), self.origin),
-                    max: project(bounds.upper.into(), self.origin),
+                    min: project(bounds.lower.into(), origin),
+                    max: project(bounds.upper.into(), origin),
                 },
                 color,
             },

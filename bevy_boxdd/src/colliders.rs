@@ -1,4 +1,6 @@
-use bevy_ecs::{lifecycle::HookContext, prelude::*, world::DeferredWorld};
+use bevy_ecs::{
+    entity_disabling::Disabled, lifecycle::HookContext, prelude::*, world::DeferredWorld,
+};
 use bevy_transform::components::Transform;
 use boxdd::{
     BodyId, Capsule, ChainDef, ChainId, Circle, Error, Polygon, Segment, ShapeId, SurfaceMaterial,
@@ -7,7 +9,7 @@ use boxdd::{
 
 use crate::{
     BoxddPhysicsWorld, ChainCollider, Collider, PhysicsMaterial, RigidBody,
-    math::{native, rotation},
+    math::{native, nonnegative, rotation},
     resources::Links,
 };
 
@@ -47,13 +49,13 @@ pub(crate) fn material_removed(mut world: DeferredWorld, context: HookContext) {
     }
 }
 
-fn destroy_shape(world: &mut World, links: &mut Links, entity: Entity) {
+pub(crate) fn destroy_shape(world: &mut World, links: &mut Links, entity: Entity) {
     if let Some(id) = links.forget_shape(entity) {
         let _ = world.destroy_shape(id, true);
     }
 }
 
-fn destroy_chain(world: &mut World, links: &mut Links, entity: Entity) {
+pub(crate) fn destroy_chain(world: &mut World, links: &mut Links, entity: Entity) {
     if let Some(id) = links.forget_chain(entity) {
         world.destroy_chain(id);
     }
@@ -68,7 +70,7 @@ type ChangedColliders = (
         Changed<PhysicsMaterial>,
         Changed<ChildOf>,
         Changed<RigidBody>,
-        (Without<RigidBody>, Changed<Transform>),
+        (With<ChildOf>, Without<RigidBody>, Changed<Transform>),
     )>,
 );
 type ColliderInputs<'a> = (
@@ -77,22 +79,23 @@ type ColliderInputs<'a> = (
     Option<&'a PhysicsMaterial>,
     Option<&'a Transform>,
     Option<&'a ChildOf>,
-    Has<RigidBody>,
+    Option<&'a RigidBody>,
 );
 
 pub(crate) fn prepare_colliders(
     mut physics: ResMut<BoxddPhysicsWorld>,
     changed: Query<Entity, ChangedColliders>,
-    colliders: Query<ColliderInputs, HasCollider>,
+    colliders: Query<ColliderInputs, (HasCollider, Without<Disabled>)>,
 ) {
     let (world, links) = physics.parts_mut();
     let mut dirty = std::mem::take(&mut links.dirty_colliders);
     dirty.extend(changed.iter());
     for entity in dirty {
-        let Ok((collider, chain, material, transform, parent, on_body)) = colliders.get(entity)
+        let Ok((collider, chain, material, transform, parent, rigid_body)) = colliders.get(entity)
         else {
             continue;
         };
+        let on_body = rigid_body.is_some();
         let owner = if on_body {
             Some(entity)
         } else {
@@ -102,9 +105,6 @@ pub(crate) fn prepare_colliders(
         else {
             destroy_shape(world, links, entity);
             destroy_chain(world, links, entity);
-            if owner.is_some() && (!on_body || parent.is_none()) {
-                links.dirty_colliders.insert(entity);
-            }
             continue;
         };
         let local = match transform {
@@ -143,8 +143,14 @@ fn sync_shape(
     geometry: &Collider,
     material: PhysicsMaterial,
 ) -> boxdd::Result<()> {
+    if links
+        .shapes
+        .get(&entity)
+        .is_some_and(|entry| entry.body != body)
+    {
+        destroy_shape(world, links, entity);
+    }
     if let Some(entry) = links.shapes.get_mut(&entity)
-        && entry.body == body
         && entry.pose == pose
         && entry.geometry == *geometry
         && entry.material.is_sensor == material.is_sensor
@@ -186,6 +192,7 @@ fn sync_shape(
     }
     let def = boxdd::ShapeDef::from(material);
     let point = |v| pose.transform_point(native(v));
+    // Create first so rejected geometry on the same body leaves its last valid shape in place.
     let id = match geometry {
         &Collider::Circle { center, radius } => {
             world.create_circle_shape(body, def, Circle::new(point(center), radius))?
@@ -247,8 +254,14 @@ fn sync_chain(
     pose: LocalPose,
     collider: &ChainCollider,
 ) -> boxdd::Result<()> {
+    if links
+        .chains
+        .get(&entity)
+        .is_some_and(|entry| entry.body != body)
+    {
+        destroy_chain(world, links, entity);
+    }
     if let Some(entry) = links.chains.get_mut(&entity)
-        && entry.body == body
         && entry.pose == pose
         && entry.collider.points == collider.points
         && entry.collider.is_loop == collider.is_loop
@@ -320,10 +333,6 @@ fn sync_chain(
         },
     );
     Ok(())
-}
-
-fn nonnegative(value: f32) -> bool {
-    value.is_finite() && value >= 0.0
 }
 
 fn valid_material(material: SurfaceMaterial) -> bool {

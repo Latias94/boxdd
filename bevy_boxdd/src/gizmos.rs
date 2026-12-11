@@ -3,11 +3,19 @@
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_color::Color;
 use bevy_ecs::prelude::*;
-use bevy_gizmos::prelude::{GizmoPrimitive2d, Gizmos};
+use bevy_gizmos::{
+    AppGizmoBuilder,
+    prelude::{GizmoConfigGroup, GizmoPrimitive2d, Gizmos},
+};
 use bevy_math::{Isometry2d, Rot2, Vec2, primitives::Capsule2d};
+use bevy_reflect::Reflect;
 use bevy_transform::components::Transform;
 
 use crate::{BoxddDebugDrawCommand as Draw, BoxddPhysicsWorld, DebugDrawOptions, HexColor};
+
+/// Bevy gizmo visibility and line configuration for Box2D diagnostics.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+pub struct BoxddGizmoConfigGroup;
 
 /// Native debug flags and the world-space size of an annotation unit.
 #[derive(Resource, Clone, Copy, Debug)]
@@ -32,7 +40,8 @@ pub struct BoxddDebugDrawPlugin;
 
 impl Plugin for BoxddDebugDrawPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<BoxddGizmoOptions>()
+        app.init_gizmo_group::<BoxddGizmoConfigGroup>()
+            .init_resource::<BoxddGizmoOptions>()
             .add_systems(PostUpdate, draw_physics);
     }
 }
@@ -40,7 +49,7 @@ impl Plugin for BoxddDebugDrawPlugin {
 fn draw_physics(
     physics: Res<BoxddPhysicsWorld>,
     options: Res<BoxddGizmoOptions>,
-    mut gizmos: Gizmos,
+    mut gizmos: Gizmos<BoxddGizmoConfigGroup>,
 ) {
     if !gizmos.config.enabled {
         return;
@@ -86,6 +95,10 @@ fn draw_physics(
                 color,
             } => {
                 let delta = end - start;
+                if delta.length_squared() <= f32::EPSILON * f32::EPSILON {
+                    gizmos.circle_2d(start, radius, rgb(color));
+                    continue;
+                }
                 let rotation = Rot2::radians(Vec2::Y.angle_to(delta));
                 let frame = Isometry2d::new(start.midpoint(end), rotation);
                 gizmos.primitive_2d(&Capsule2d::new(radius, delta.length()), frame, rgb(color));
@@ -131,7 +144,7 @@ fn draw_physics(
 }
 
 fn polygon(
-    gizmos: &mut Gizmos,
+    gizmos: &mut Gizmos<BoxddGizmoConfigGroup>,
     transform: Transform,
     vertices: &[Vec2],
     radius: f32,

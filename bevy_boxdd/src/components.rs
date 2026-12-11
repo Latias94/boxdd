@@ -150,6 +150,8 @@ pub struct PhysicsMaterial {
     pub filter: Filter,
     pub is_sensor: bool,
     pub enable_sensor_events: bool,
+    /// Generates contact begin and end events for newly created contacts. Toggling this flag
+    /// leaves contacts that already exist with their current event setting.
     pub enable_contact_events: bool,
     pub enable_hit_events: bool,
     pub enable_pre_solve_events: bool,
@@ -185,8 +187,9 @@ impl From<PhysicsMaterial> for ShapeDef {
     }
 }
 
-/// One-sided terrain with at least four body-local points. Loops wind counterclockwise. An open
-/// chain has one segment per adjacent pair of points and extends its first and last edges for ghosts.
+/// One-sided terrain with at least two points for open chains and at least three for closed loops.
+/// Points are body-local. An open chain has one segment per adjacent pair of points and extends
+/// its first and last edges for ghosts.
 #[derive(Component, Clone, Debug, PartialEq)]
 #[require(Transform)]
 #[component(on_remove = colliders::remove_chain)]
@@ -200,6 +203,7 @@ pub struct ChainCollider {
 }
 
 impl ChainCollider {
+    /// An open chain with at least two points.
     pub fn open(points: impl IntoIterator<Item = Vec2>) -> Self {
         Self {
             points: points.into_iter().collect(),
@@ -210,6 +214,7 @@ impl ChainCollider {
         }
     }
 
+    /// A closed loop with at least three points in counterclockwise order.
     pub fn closed(points: impl IntoIterator<Item = Vec2>) -> Self {
         Self {
             is_loop: true,
@@ -218,30 +223,17 @@ impl ChainCollider {
     }
 
     /// Build closed contours from polygons in a common local frame, preserving Box2D's status.
-    pub fn from_polygons(polygons: &[Polygon], weld_tolerance: f32) -> (ChainStatus, Vec<Self>) {
-        let result = boxdd::compute_chains(polygons, weld_tolerance);
+    pub fn from_polygons(
+        polygons: &[Polygon],
+        weld_tolerance: f32,
+    ) -> boxdd::Result<(ChainStatus, Vec<Self>)> {
+        let result = boxdd::compute_chains(polygons, weld_tolerance)?;
         let chains = result
             .chains
             .into_iter()
-            .map(|contour| {
-                let mut points: Vec<_> = contour.points.into_iter().map(bevy).collect();
-                // Box2D's chain constructor requires four points, including for triangular loops.
-                if let [a, b, c] = points.as_slice() {
-                    let edges = [(*a, *b), (*b, *c), (*c, *a)];
-                    let (index, (start, end)) = edges
-                        .into_iter()
-                        .enumerate()
-                        .max_by(|(_, a), (_, b)| {
-                            a.0.distance_squared(a.1)
-                                .total_cmp(&b.0.distance_squared(b.1))
-                        })
-                        .expect("triangle has edges");
-                    points.insert(index + 1, start.midpoint(end));
-                }
-                Self::closed(points)
-            })
+            .map(|contour| Self::closed(contour.points.into_iter().map(bevy)))
             .collect();
-        (result.status, chains)
+        Ok((result.status, chains))
     }
 }
 
@@ -262,7 +254,7 @@ pub struct ExternalForce(pub Vec2);
 pub struct ExternalTorque(pub f32);
 
 /// One-shot impulse at the center of mass. The impulse is zeroed after application.
-#[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct LinearImpulse {
     pub impulse: Vec2,
     pub wake: bool,
@@ -275,10 +267,24 @@ impl LinearImpulse {
             wake: true,
         }
     }
+
+    /// Applies an impulse only while the body is awake.
+    pub const fn new_sleeping(impulse: Vec2) -> Self {
+        Self {
+            impulse,
+            wake: false,
+        }
+    }
+}
+
+impl Default for LinearImpulse {
+    fn default() -> Self {
+        Self::new(Vec2::ZERO)
+    }
 }
 
 /// One-shot angular impulse. The impulse is zeroed after application.
-#[derive(Component, Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Component, Copy, Clone, Debug, PartialEq)]
 pub struct AngularImpulse {
     pub impulse: f32,
     pub wake: bool,
@@ -290,5 +296,19 @@ impl AngularImpulse {
             impulse,
             wake: true,
         }
+    }
+
+    /// Applies an impulse only while the body is awake.
+    pub const fn new_sleeping(impulse: f32) -> Self {
+        Self {
+            impulse,
+            wake: false,
+        }
+    }
+}
+
+impl Default for AngularImpulse {
+    fn default() -> Self {
+        Self::new(0.0)
     }
 }

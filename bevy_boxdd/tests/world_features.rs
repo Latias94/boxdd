@@ -35,8 +35,15 @@ fn spatial_queries_explosion_and_debug_draw_use_bevy_coordinates() {
         ))
         .id();
     step(&mut app, 1);
-    let world = physics(&app);
+    let world = physics(&app).world();
     let shape = world.entity_shape(wall).unwrap();
+    let body = world.entity_body(wall).unwrap();
+    assert_eq!(world.body_entity(body), Some(wall));
+    assert_eq!(world.shape_entity(shape), Some(wall));
+    assert_eq!(
+        world.body(body).unwrap().position(),
+        world.to_world(Vec2::ZERO)
+    );
     let filter = QueryFilter::default();
     let origin = Vec2::new(-3.0, 0.0);
     let motion = Vec2::new(8.0, 0.0);
@@ -45,6 +52,11 @@ fn spatial_queries_explosion_and_debug_draw_use_bevy_coordinates() {
     assert_eq!(hit.shape_id, shape);
     assert!((hit.point.x + 0.5).abs() < 0.001);
     assert_eq!(hit.normal, Vec2::NEG_X);
+    let native_hit = world
+        .raw()
+        .cast_ray_closest(world.to_world(origin), [8.0, 0.0], filter)
+        .unwrap();
+    assert_eq!(world.to_local(native_hit.point), hit.point);
     assert_eq!(world.cast_ray_all(origin, motion, filter).len(), 2);
     assert_eq!(
         world.overlap_aabb(Aabb2d::new(Vec2::ZERO, Vec2::ONE), filter),
@@ -77,6 +89,7 @@ fn spatial_queries_explosion_and_debug_draw_use_bevy_coordinates() {
     assert!(commands.iter().any(|cmd| matches!(cmd,
         BoxddDebugDrawCommand::SolidCircle { transform, .. } if transform.translation.x == 3.0
     )));
+    drop(world);
     app.world_mut()
         .resource_mut::<BoxddPhysicsWorld>()
         .explode(BoxddExplosion {
@@ -87,6 +100,62 @@ fn spatial_queries_explosion_and_debug_draw_use_bevy_coordinates() {
         });
     step(&mut app, 1);
     assert!(app.world().get::<LinearVelocity>(actor).unwrap().0.x > 0.0);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn nested_resource_queries_fail_without_reentering_the_mutex() {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let physics = BoxddPhysicsWorld::default();
+    let (finished, result) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let nested = catch_unwind(AssertUnwindSafe(|| {
+            let _world = physics.world();
+            physics.cast_ray_closest(Vec2::ZERO, Vec2::X, QueryFilter::default());
+        }));
+        let panic = nested.expect_err("nested read must panic");
+        assert_eq!(
+            panic.downcast_ref::<&str>().copied(),
+            Some(
+                "BoxddPhysicsWorld read guard is already held on this thread; drop the guard or run queries through the guard"
+            )
+        );
+        assert_eq!(physics.world().counters().body_count, 0);
+        finished.send(()).unwrap();
+    });
+    result
+        .recv_timeout(Duration::from_secs(2))
+        .expect("nested read did not finish");
+    worker.join().unwrap();
+}
+
+#[test]
+fn other_threads_can_read_after_the_current_guard_is_released() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let physics = BoxddPhysicsWorld::default();
+    let world = physics.world();
+    let gravity = world.gravity();
+    thread::scope(|scope| {
+        let (started, ready) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let physics = &physics;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            done.send(physics.world().gravity()).unwrap();
+        });
+        ready.recv().unwrap();
+        let while_held = result.recv_timeout(Duration::from_millis(50));
+        drop(world);
+        assert_eq!(while_held, Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(result.recv().unwrap(), gravity);
+    });
 }
 
 #[test]
@@ -110,7 +179,8 @@ fn chains_support_segments_polygon_contours_and_in_place_material_updates() {
             Polygon::offset_box(1.0, 1.0, [2.0, 0.0], boxdd::Rot::IDENTITY),
         ],
         0.01,
-    );
+    )
+    .unwrap();
     assert_eq!(status, ChainStatus::Success);
     assert_eq!(closed.len(), 1);
     assert!(closed[0].is_loop);
@@ -122,20 +192,27 @@ fn chains_support_segments_polygon_contours_and_in_place_material_updates() {
             closed.into_iter().next().unwrap(),
         ))
         .id();
-    let (_, triangle) = ChainCollider::from_polygons(
-        &[
-            Polygon::from_points(&[boxdd::Vec2::ZERO, boxdd::Vec2::X, boxdd::Vec2::Y], 0.0)
-                .unwrap(),
-        ],
-        0.01,
-    );
-    assert_eq!(triangle[0].points.len(), 4);
+    let polygon =
+        Polygon::from_points(&[boxdd::Vec2::ZERO, boxdd::Vec2::X, boxdd::Vec2::Y], 0.0).unwrap();
+    assert!(ChainCollider::from_polygons(&[polygon], -1.0).is_err());
+    let (status, triangles) = ChainCollider::from_polygons(&[polygon], 0.01).unwrap();
+    assert_eq!(status, ChainStatus::Success);
+    assert_eq!(triangles.len(), 1);
+    assert_eq!(triangles[0].points.len(), 3);
     let triangle = app
         .world_mut()
         .spawn((
             RigidBody::Static,
             Transform::from_xyz(0.0, -12.0, 0.0),
-            triangle.into_iter().next().unwrap(),
+            ChainCollider::closed([Vec2::ZERO, Vec2::X, Vec2::Y]),
+        ))
+        .id();
+    let single_edge = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Transform::from_xyz(0.0, -16.0, 0.0),
+            ChainCollider::open([Vec2::X, Vec2::NEG_X]),
         ))
         .id();
     step(&mut app, 1);
@@ -152,7 +229,13 @@ fn chains_support_segments_polygon_contours_and_in_place_material_updates() {
     assert_eq!(hit.entity, Some(terrain));
     assert_eq!(hit.normal, Vec2::Y);
     assert!(physics(&app).entity_chain(contour).is_some());
-    assert!(physics(&app).entity_chain(triangle).is_some());
+    {
+        let world = physics(&app).world();
+        for (entity, count) in [(triangle, 3), (single_edge, 1)] {
+            let chain = world.entity_chain(entity).unwrap();
+            assert_eq!(world.chain(chain).unwrap().segment_count(), count);
+        }
+    }
 
     let filter = Filter {
         category_bits: 2,
@@ -237,4 +320,93 @@ fn buoyancy_and_wind_zones_act_on_overlapping_dynamic_shapes() {
         velocity(windy)
     );
     assert_eq!(velocity(control).x, 0.0);
+}
+
+#[test]
+fn invalid_effect_inputs_are_ignored_and_corrected_inputs_apply_forces() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default().with_gravity(-Vec2::Y * 10.0));
+    let water = BuoyancyVolume {
+        half_extents: Vec2::splat(4.0),
+        density: 4.0,
+        ..Default::default()
+    };
+    let wind = WindZone {
+        half_extents: Vec2::splat(4.0),
+        velocity: Vec2::X * 5.0,
+        ..Default::default()
+    };
+    let water_entity = app
+        .world_mut()
+        .spawn(BuoyancyVolume {
+            density: -1.0,
+            ..water
+        })
+        .id();
+    let wind_entity = app.world_mut().spawn(WindZone { drag: -1.0, ..wind }).id();
+    let mut spawn_body = |x| {
+        app.world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                Collider::circle(0.5),
+                LinearVelocity::default(),
+                Transform::from_xyz(x, 0.0, 0.0),
+            ))
+            .id()
+    };
+    let actor = spawn_body(0.0);
+    let control = spawn_body(12.0);
+    step(&mut app, 1);
+    let shape = physics(&app).entity_shape(actor).unwrap();
+    let surface = WaterSurface {
+        position: Vec2::Y,
+        density: 4.0,
+        ..Default::default()
+    };
+    {
+        let mut physics = app.world_mut().resource_mut::<BoxddPhysicsWorld>();
+        for invalid in [
+            WaterSurface {
+                normal: Vec2::ZERO,
+                ..surface
+            },
+            WaterSurface {
+                normal: Vec2::new(f32::NAN, 0.0),
+                ..surface
+            },
+            WaterSurface {
+                position: Vec2::splat(f32::INFINITY),
+                ..surface
+            },
+            WaterSurface {
+                density: -1.0,
+                ..surface
+            },
+            WaterSurface {
+                linear_drag: -1.0,
+                ..surface
+            },
+            WaterSurface {
+                angular_drag: f32::NAN,
+                ..surface
+            },
+            WaterSurface {
+                velocity: Vec2::splat(f32::NAN),
+                ..surface
+            },
+        ] {
+            physics.apply_buoyancy(shape, &invalid);
+        }
+        physics.apply_wind(shape, wind.velocity, -1.0, 0.0, true);
+        physics.apply_wind(shape, wind.velocity, 1.0, f32::INFINITY, true);
+        physics.apply_wind(shape, Vec2::splat(f32::NAN), 1.0, 0.0, true);
+    }
+    step(&mut app, 1);
+    let velocity = |app: &App, entity| app.world().get::<LinearVelocity>(entity).unwrap().0;
+    assert_eq!(velocity(&app, actor), velocity(&app, control));
+    app.world_mut().entity_mut(water_entity).insert(water);
+    app.world_mut().entity_mut(wind_entity).insert(wind);
+    step(&mut app, 1);
+    assert!(velocity(&app, actor).y > velocity(&app, control).y);
+    assert!(velocity(&app, actor).x > 0.0);
 }

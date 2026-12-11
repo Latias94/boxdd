@@ -10,6 +10,10 @@ pub(crate) fn bevy(value: boxdd::Vec2) -> Vec2 {
     Vec2::new(value.x, value.y)
 }
 
+pub(crate) fn nonnegative(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
 pub(crate) fn rotation(transform: &Transform) -> Rot {
     Rot::from_radians(transform.rotation.to_euler(EulerRot::XYZ).2)
 }

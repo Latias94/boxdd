@@ -16,7 +16,7 @@
 use boxdd::{BodyDef, Circle, Position, ShapeDef, World, WorldDef};
 
 fn main() -> boxdd::Result<()> {
-    let mut world = World::new(WorldDef::default().gravity([0.0, -9.8]));
+    let mut world = World::try_new(WorldDef::default().gravity([0.0, -9.8]))?;
     let body = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 2.0)));
     world.create_circle_shape(body, ShapeDef::default(), Circle::unit(0.5))?;
 
@@ -28,14 +28,15 @@ fn main() -> boxdd::Result<()> {
 }
 ```
 
-Create worlds directly with `World::new` or `World::default`. Store the IDs returned by creation, then borrow views as needed. `world.body(id)`, spatial queries, and debug drawing borrow `&World`. Changes require `&mut World`. `World: Send` lets you move the world to another thread between steps. `World` is `!Sync`.
+Create worlds with `World::try_new` to handle configuration errors or exhausted world slots, or use `World::new` and `World::default`. Store the IDs returned by creation, then borrow views as needed. `world.body(id)`, spatial queries, and debug drawing borrow `&World`. Changes require `&mut World`. `World: Send` lets you move the world to another thread between steps. `World` is `!Sync`.
 
 ## Physics APIs
 
 - Ten joint types include distance, filter, motion lock, motor, mover, pogo, prismatic, revolute, weld, and wheel.
 - `World::step_with` gives your executor batches of `StepTask`s to run. `World::step` uses Box2D's scheduler.
-- The upstream chain builder is available through `compute_chains`. `ShapeMut::apply_buoyancy` applies forces to submerged shapes.
-- Queries, `DynamicTree`, debug drawing, and pre-solve support Rust callbacks. `World::state_hash` helps compare simulation states in deterministic runs.
+- `compute_chains` returns `Result<ChainBuildResult>` with the merge status and closed contours. Open chains need at least two points and closed loops need at least three counterclockwise points. `ShapeMut::apply_buoyancy` applies forces to submerged shapes.
+- Queries, `DynamicTree`, and debug drawing support Rust callbacks. `World::set_pre_solve_callback` handles contact manifolds and `World::set_pre_continuous_callback` can skip the response to a continuous collision. `World::state_hash` helps compare simulation states in deterministic runs.
+- `bevy_boxdd` provides scoped Bevy-space queries and optional diagnostics through `BoxddDebugDrawPlugin` and `BoxddGizmoConfigGroup`.
 
 World-space coordinates use `Position` and `WorldTransform`. The `double-precision` Cargo feature selects `f64` world coordinates in both Rust and C. Local vectors, rotations, and transforms use `f32` in both modes. Enable precision on `boxdd` (or `bevy_boxdd` when using its integration) so it propagates to `boxdd-sys`.
 
@@ -54,7 +55,7 @@ cargo run -p xtask -- verify
 
 Install a C17 compiler, `cargo-nextest`, and the WASM prerequisites to run the full suite. [CI and local checks](docs/development/ci.md) · [Upstream updates](docs/development/upstream-sync.md)
 
-Explore the source for runnable scenes. [Native examples](boxdd/examples) · [Bevy examples](bevy_boxdd/examples) · [WASM smoke](examples-wasm)
+Explore 14 `boxdd` examples and seven headless `bevy_boxdd` examples. [Native examples](boxdd/examples) · [Bevy examples](bevy_boxdd/examples) · [WASM smoke](examples-wasm)
 
 ## License
 

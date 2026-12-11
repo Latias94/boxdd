@@ -1,13 +1,18 @@
 //! Continuous buoyancy and wind on dynamic shapes.
 
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity_disabling::Disabled, prelude::*};
 use bevy_math::Vec2;
 use bevy_transform::components::Transform;
-use boxdd::{Polygon, QueryFilter, ShapeId, ShapeProxy};
+use boxdd::{Polygon, Position, QueryFilter, ShapeId, ShapeProxy, World};
 
-use crate::{BoxddPhysicsWorld, math::native};
+use crate::{
+    BoxddPhysicsWorld, RigidBody,
+    math::{native, nonnegative},
+    origin::VolumeCenters,
+};
 
-/// A water surface with a Bevy-local point and a unit normal pointing out of the water.
+/// A water surface with a Bevy-local point and a nonzero normal pointing out of the water.
+/// The normal is normalized before use.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaterSurface {
     pub position: Vec2,
@@ -30,6 +35,15 @@ impl Default for WaterSurface {
             angular_drag: 1.0,
             wake: true,
         }
+    }
+}
+
+impl WaterSurface {
+    fn valid_coefficients(&self) -> bool {
+        self.velocity.is_finite()
+            && nonnegative(self.density)
+            && nonnegative(self.linear_drag)
+            && nonnegative(self.angular_drag)
     }
 }
 
@@ -91,85 +105,134 @@ impl BoxddPhysicsWorld {
     /// Add buoyancy and drag to a shape for the next simulation step.
     pub fn apply_buoyancy(&mut self, id: ShapeId, water: &WaterSurface) {
         let position = self.to_world(water.position);
-        if let Some(mut shape) = self.parts_mut().0.shape_mut(id)
-            && !shape.is_sensor()
+        let normal = water.normal.normalize_or_zero();
+        if !water.position.is_finite()
+            || !position.is_finite()
+            || !water.normal.is_finite()
+            || normal == Vec2::ZERO
+            || !water.valid_coefficients()
         {
-            shape.apply_buoyancy(
-                native(water.normal),
-                position,
-                water.density,
-                native(water.velocity),
-                water.linear_drag,
-                water.angular_drag,
-                water.wake,
+            log::warn!(
+                "WaterSurface on shape {id:?}: invalid position, normal, velocity, density, or drag"
             );
+            return;
         }
+        apply_water(self.parts_mut().0, id, water, position, native(normal));
     }
 
     /// Add drag and lift to a shape for the next simulation step.
     pub fn apply_wind(&mut self, id: ShapeId, velocity: Vec2, drag: f32, lift: f32, wake: bool) {
-        if let Some(mut shape) = self.parts_mut().0.shape_mut(id)
-            && !shape.is_sensor()
-        {
-            shape.apply_wind(native(velocity), drag, lift, wake);
+        if !valid_wind(velocity, drag, lift) {
+            log::warn!("Wind on shape {id:?}: invalid velocity, drag, or lift");
+            return;
         }
+        apply_wind(self.parts_mut().0, id, velocity, drag, lift, wake);
     }
 }
 
+type VolumeInputs<'a, V> = (Entity, &'a V, &'a Transform, Has<RigidBody>);
+type RootVolume = (Without<ChildOf>, Without<Disabled>);
+
 pub(crate) fn apply_volumes(
     mut physics: ResMut<BoxddPhysicsWorld>,
-    water: Query<(&BuoyancyVolume, &Transform), Without<ChildOf>>,
-    wind: Query<(&WindZone, &Transform), Without<ChildOf>>,
+    centers: Res<VolumeCenters>,
+    water: Query<VolumeInputs<BuoyancyVolume>, RootVolume>,
+    wind: Query<VolumeInputs<WindZone>, RootVolume>,
     mut hits: Local<Vec<ShapeId>>,
 ) {
-    for (volume, transform) in &water {
-        let center = transform.translation.truncate();
-        let Some(proxy) = region(volume.half_extents) else {
-            log::warn!("BuoyancyVolume requires positive finite half_extents");
-            continue;
-        };
-        if !center.is_finite() {
+    let origin = physics.origin;
+    let center = |entity, local, attached| {
+        if attached {
+            origin + native(local)
+        } else {
+            centers.absolute(entity, local, origin)
+        }
+    };
+    let world = physics.parts_mut().0;
+    for (entity, volume, transform, attached) in &water {
+        if !valid_region(volume.half_extents) {
+            log::warn!("BuoyancyVolume on {entity}: expected positive finite half_extents");
             continue;
         }
+        let center = center(entity, transform.translation.truncate(), attached);
+        let position = center + boxdd::Vec2::new(0.0, volume.half_extents.y);
         let surface = WaterSurface {
-            position: center + Vec2::Y * volume.half_extents.y,
-            normal: Vec2::Y,
             density: volume.density,
             velocity: volume.velocity,
             linear_drag: volume.linear_drag,
             angular_drag: volume.angular_drag,
             wake: volume.wake,
+            ..WaterSurface::default()
         };
-        let origin = physics.to_world(center);
-        physics
-            .parts_mut()
-            .0
-            .overlap_shape_into(origin, &proxy, volume.filter, &mut hits);
+        if !position.is_finite() || !surface.valid_coefficients() {
+            log::warn!("BuoyancyVolume on {entity}: invalid position, velocity, density, or drag");
+            continue;
+        }
+        world.overlap_shape_into(
+            center,
+            &region(volume.half_extents),
+            volume.filter,
+            &mut hits,
+        );
         for &id in hits.iter() {
-            physics.apply_buoyancy(id, &surface);
+            apply_water(world, id, &surface, position, boxdd::Vec2::Y);
         }
     }
-    for (zone, transform) in &wind {
-        let center = transform.translation.truncate();
-        let Some(proxy) = region(zone.half_extents) else {
-            log::warn!("WindZone requires positive finite half_extents");
-            continue;
-        };
-        if !center.is_finite() {
+    for (entity, zone, transform, attached) in &wind {
+        if !valid_region(zone.half_extents) {
+            log::warn!("WindZone on {entity}: expected positive finite half_extents");
             continue;
         }
-        let origin = physics.to_world(center);
-        physics
-            .parts_mut()
-            .0
-            .overlap_shape_into(origin, &proxy, zone.filter, &mut hits);
+        let center = center(entity, transform.translation.truncate(), attached);
+        if !center.is_finite() || !valid_wind(zone.velocity, zone.drag, zone.lift) {
+            log::warn!("WindZone on {entity}: invalid position, velocity, drag, or lift");
+            continue;
+        }
+        world.overlap_shape_into(center, &region(zone.half_extents), zone.filter, &mut hits);
         for &id in hits.iter() {
-            physics.apply_wind(id, zone.velocity, zone.drag, zone.lift, zone.wake);
+            apply_wind(world, id, zone.velocity, zone.drag, zone.lift, zone.wake);
         }
     }
 }
 
-fn region(half_extents: Vec2) -> Option<ShapeProxy> {
-    (half_extents.is_finite() && half_extents.min_element() > 0.0)
-        .then(|| ShapeProxy::from_polygon(&Polygon::box_(half_extents.x, half_extents.y)))
+fn valid_region(half_extents: Vec2) -> bool {
+    half_extents.is_finite() && half_extents.min_element() > 0.0
+}
+
+fn region(half_extents: Vec2) -> ShapeProxy {
+    ShapeProxy::from_polygon(&Polygon::box_(half_extents.x, half_extents.y))
+}
+
+fn valid_wind(velocity: Vec2, drag: f32, lift: f32) -> bool {
+    velocity.is_finite() && nonnegative(drag) && lift.is_finite()
+}
+
+fn apply_wind(world: &mut World, id: ShapeId, velocity: Vec2, drag: f32, lift: f32, wake: bool) {
+    if let Some(mut shape) = world.shape_mut(id)
+        && !shape.is_sensor()
+    {
+        shape.apply_wind(native(velocity), drag, lift, wake);
+    }
+}
+
+fn apply_water(
+    world: &mut World,
+    id: ShapeId,
+    water: &WaterSurface,
+    position: Position,
+    normal: boxdd::Vec2,
+) {
+    if let Some(mut shape) = world.shape_mut(id)
+        && !shape.is_sensor()
+    {
+        shape.apply_buoyancy(
+            normal,
+            position,
+            water.density,
+            native(water.velocity),
+            water.linear_drag,
+            water.angular_drag,
+            water.wake,
+        );
+    }
 }

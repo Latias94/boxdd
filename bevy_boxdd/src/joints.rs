@@ -1,13 +1,34 @@
 //! First-class ECS components for the ten Box2D joint types.
 
-use bevy_ecs::{entity::EntityHashMap, lifecycle::HookContext, prelude::*, world::DeferredWorld};
+use bevy_ecs::{
+    entity::{EntityHashMap, EntityMapper, MapEntities},
+    entity_disabling::Disabled,
+    lifecycle::HookContext,
+    prelude::*,
+    world::DeferredWorld,
+};
 use bevy_math::Vec2;
-use boxdd::{ConstraintTuning, JointBase, JointId, JointType, Rot, World};
+use boxdd::{
+    BodyId, ConstraintTuning, Error, JointBase, JointId, JointType, Rot, World, WorldToken,
+};
 
 use crate::{
-    BoxddPhysicsWorld,
-    math::{bevy, native},
+    BoxddPhysicsWorld, BoxddWorldRead,
+    math::{bevy, native, nonnegative},
 };
+
+pub(crate) const JOINT_TYPES: [JointType; 10] = [
+    JointType::Distance,
+    JointType::Revolute,
+    JointType::Prismatic,
+    JointType::Wheel,
+    JointType::Weld,
+    JointType::Motor,
+    JointType::Filter,
+    JointType::Mover,
+    JointType::Pogo,
+    JointType::MotionLock,
+];
 
 /// A frame relative to the origin and axes of a body.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -22,7 +43,10 @@ impl JointFrame {
     }
 
     fn native(self) -> boxdd::Transform {
-        boxdd::Transform::new(native(self.anchor), Rot::from_radians(self.angle))
+        boxdd::Transform::new(
+            native(self.anchor),
+            Rot::from_radians(self.angle % std::f32::consts::TAU),
+        )
     }
 }
 
@@ -46,21 +70,57 @@ impl JointConfig {
 
     /// Capture local frames from a Bevy-local point and an x axis after both bodies are prepared.
     pub fn at_world_anchor(
-        physics: &BoxddPhysicsWorld,
+        world: &BoxddWorldRead<'_>,
         body_a: Entity,
         body_b: Entity,
         anchor: Vec2,
         axis: Vec2,
     ) -> Option<Self> {
         let base = JointBase::from_world_anchor_and_axis(
-            &physics.world(),
-            physics.entity_body(body_a)?,
-            physics.entity_body(body_b)?,
-            physics.to_world(anchor),
+            world.raw(),
+            world.entity_body(body_a)?,
+            world.entity_body(body_b)?,
+            world.to_world(anchor),
             native(axis),
         )
         .ok()?;
         Some(Self::from_base(body_a, body_b, base))
+    }
+
+    fn validate(&self, operation: &'static str) -> boxdd::Result<()> {
+        if [self.frame_a, self.frame_b]
+            .iter()
+            .any(|frame| !frame.anchor.is_finite() || !frame.angle.is_finite())
+        {
+            return Err(Error::invalid_argument(
+                operation,
+                "joint frames must be finite",
+            ));
+        }
+        if ![
+            self.tuning.hertz,
+            self.tuning.damping_ratio,
+            self.force_threshold,
+            self.torque_threshold,
+        ]
+        .into_iter()
+        .all(nonnegative)
+        {
+            return Err(Error::invalid_argument(
+                operation,
+                "joint tuning and thresholds must be finite and nonnegative",
+            ));
+        }
+        Ok(())
+    }
+
+    fn native(&self, body_a: BodyId, body_b: BodyId) -> JointBase {
+        JointBase::new(body_a, body_b)
+            .local_frames(self.frame_a.native(), self.frame_b.native())
+            .collide_connected(self.collide_connected)
+            .constraint_tuning(self.tuning)
+            .force_threshold(self.force_threshold)
+            .torque_threshold(self.torque_threshold)
     }
 
     fn from_base(body_a: Entity, body_b: Entity, base: JointBase) -> Self {
@@ -77,11 +137,18 @@ impl JointConfig {
     }
 }
 
+impl MapEntities for JointConfig {
+    fn map_entities<E: EntityMapper>(&mut self, mapper: &mut E) {
+        self.body_a = mapper.get_mapped(self.body_a);
+        self.body_b = mapper.get_mapped(self.body_b);
+    }
+}
+
 pub(crate) trait JointComponent: Component + Copy + PartialEq {
     const KIND: JointType;
     fn config(&self) -> JointConfig;
     fn needs_replacement(&self, old: &Self) -> bool;
-    fn create(&self, world: &mut World, base: JointBase) -> boxdd::Result<JointId>;
+    fn create(&self, world: &mut World, body_a: BodyId, body_b: BodyId) -> boxdd::Result<JointId>;
     fn patch(&self, world: &mut World, id: JointId, old: &Self) -> boxdd::Result<()>;
 }
 
@@ -90,16 +157,18 @@ macro_rules! joint_component {
     (
         $(#[$doc:meta])*
         $name:ident : $kind:ident ($def:ident, $create:ident, $get_mut:ident) {
-            $($(#[$field_doc:meta])* $field:ident : $ty:ident => $setter:ident,)*
+            $($(#[$field_doc:meta])* $field:ident : $ty:ident => $setter:ident $([$check:ident])?,)*
         }
-        $(ranges { $(($lower:ident, $upper:ident) => $range_setter:ident,)* })?
-        $(creation { $($(#[$init_doc:meta])* $initial:ident : $init_ty:ident,)* })?
-        $(locks { $($lock:ident => $axis:literal,)* })?
+        $(ranges { $(($lower:ident, $upper:ident) => $range_setter:ident $([$range_check:ident])?,)* })?
+        $(creation { $($(#[$init_doc:meta])* $initial:ident : $init_ty:ident $([$init_check:ident])?,)* })?
+        $(locks { $($lock:ident,)* })?
+        $(validate($joint:ident) { $valid:expr => $message:literal })?
     ) => {
         $(#[$doc])*
         #[derive(Component, Clone, Copy, Debug, PartialEq)]
         #[component(on_remove = remove_joint::<$name>)]
         pub struct $name {
+            #[entities]
             pub config: JointConfig,
             $($(#[$field_doc])* pub $field: $ty,)*
             $($(pub $lower: f32, pub $upper: f32,)*)?
@@ -129,6 +198,19 @@ macro_rules! joint_component {
                 self.config.frame_b = frame_b;
                 self
             }
+
+            fn validate(&self) -> boxdd::Result<()> {
+                let operation = stringify!($name);
+                self.config.validate(operation)?;
+                $(joint_component!(@check operation, self.$field: $ty $([$check])?);)*
+                $($(joint_component!(@check operation, self.$initial: $init_ty $([$init_check])?);)*)?
+                $($(joint_component!(@range operation, self.$lower, $upper $([$range_check])?);)*)?
+                $(let $joint = self;
+                if !$valid {
+                    return Err(Error::invalid_argument(operation, $message));
+                })?
+                Ok(())
+            }
         }
 
         impl JointComponent for $name {
@@ -141,9 +223,10 @@ macro_rules! joint_component {
                     $($(|| self.$initial != old.$initial)*)?
             }
 
-            fn create(&self, world: &mut World, base: JointBase) -> boxdd::Result<JointId> {
+            fn create(&self, world: &mut World, body_a: BodyId, body_b: BodyId) -> boxdd::Result<JointId> {
+                self.validate()?;
                 world.$create(boxdd::$def {
-                    base,
+                    base: self.config.native(body_a, body_b),
                     $($field: joint_component!(@native $ty, self.$field),)*
                     $($($lower: self.$lower, $upper: self.$upper,)*)?
                     $($($initial: joint_component!(@native $init_ty, self.$initial),)*)?
@@ -152,6 +235,7 @@ macro_rules! joint_component {
             }
 
             fn patch(&self, world: &mut World, id: JointId, old: &Self) -> boxdd::Result<()> {
+                self.validate()?;
                 let mut joint = world.$get_mut(id)?;
                 let config = self.config;
                 if config.frame_a != old.config.frame_a { joint.set_local_frame_a(config.frame_a.native()); }
@@ -164,11 +248,33 @@ macro_rules! joint_component {
                 $($(if (self.$lower, self.$upper) != (old.$lower, old.$upper) {
                     joint.$range_setter(self.$lower, self.$upper);
                 })*)?
-                $($(if self.$lock != old.$lock { joint.enable_linear_lock($axis, self.$lock); })*)?
+                $($(if self.$lock != old.$lock { joint.$lock(self.$lock); })*)?
                 joint.wake_bodies();
                 Ok(())
             }
         }
+    };
+    (@check $operation:ident, $joint:ident.$field:ident: bool) => {};
+    (@check $operation:ident, $joint:ident.$field:ident: $ty:ident) => {
+        if !$joint.$field.is_finite() {
+            return Err(Error::invalid_argument($operation, concat!(stringify!($field), " must be finite")));
+        }
+    };
+    (@check $operation:ident, $joint:ident.$field:ident: $ty:ident [$check:ident]) => {
+        if !$check($joint.$field) {
+            return Err(Error::invalid_argument($operation, concat!("invalid ", stringify!($field))));
+        }
+    };
+    (@range $operation:ident, $joint:ident.$lower:ident, $upper:ident) => {
+        if !$joint.$lower.is_finite() || !$joint.$upper.is_finite() || $joint.$lower > $joint.$upper {
+            return Err(Error::invalid_argument($operation, concat!(
+                stringify!($lower), " and ", stringify!($upper), " must be finite and ordered"
+            )));
+        }
+    };
+    (@range $operation:ident, $joint:ident.$lower:ident, $upper:ident [finite]) => {
+        joint_component!(@check $operation, $joint.$lower: f32);
+        joint_component!(@check $operation, $joint.$upper: f32);
     };
     (@bevy Vec2, $value:expr) => { bevy($value) };
     (@bevy $ty:ident, $value:expr) => { $value };
@@ -176,21 +282,30 @@ macro_rules! joint_component {
     (@native $ty:ident, $value:expr) => { $value };
 }
 
+fn positive(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+fn nonnegative_vec2(value: Vec2) -> bool {
+    nonnegative(value.x) && nonnegative(value.y)
+}
+
 joint_component! {
     /// Fixed distance or spring between two anchors. Limits and motor require the spring.
     DistanceJoint: Distance (DistanceJointDef, create_distance_joint, distance_joint_mut) {
-        rest_length: f32 => set_rest_length,
+        rest_length: f32 => set_rest_length [positive],
         enable_spring: bool => enable_spring,
-        spring_hertz: f32 => set_spring_hertz,
-        spring_damping_ratio: f32 => set_spring_damping_ratio,
+        spring_hertz: f32 => set_spring_hertz [nonnegative],
+        spring_damping_ratio: f32 => set_spring_damping_ratio [nonnegative],
         enable_limit: bool => enable_limit,
         enable_motor: bool => enable_motor,
-        max_motor_force: f32 => set_max_motor_force,
+        max_motor_force: f32 => set_max_motor_force [nonnegative],
         target_motor_speed: f32 => set_target_motor_speed,
     }
     ranges {
         (lower_spring_force, upper_spring_force) => set_spring_force_range,
-        (min_length, max_length) => set_limits,
+        // Box2D clamps and orders these bounds on both creation and update.
+        (min_length, max_length) => set_limits [finite],
     }
 }
 
@@ -199,12 +314,12 @@ joint_component! {
     RevoluteJoint: Revolute (RevoluteJointDef, create_revolute_joint, revolute_joint_mut) {
         target_angle: f32 => set_target_angle,
         enable_spring: bool => enable_spring,
-        spring_hertz: f32 => set_spring_hertz,
-        spring_damping_ratio: f32 => set_spring_damping_ratio,
-        max_spring_torque: f32 => set_max_spring_torque,
+        spring_hertz: f32 => set_spring_hertz [nonnegative],
+        spring_damping_ratio: f32 => set_spring_damping_ratio [nonnegative],
+        max_spring_torque: f32 => set_max_spring_torque [nonnegative],
         enable_limit: bool => enable_limit,
         enable_motor: bool => enable_motor,
-        max_motor_torque: f32 => set_max_motor_torque,
+        max_motor_torque: f32 => set_max_motor_torque [nonnegative],
         target_motor_speed: f32 => set_target_motor_speed,
     }
     ranges { (lower_angle, upper_angle) => set_limits, }
@@ -214,12 +329,12 @@ joint_component! {
     /// A slider along frame A's x axis with optional spring, limits, and motor.
     PrismaticJoint: Prismatic (PrismaticJointDef, create_prismatic_joint, prismatic_joint_mut) {
         enable_spring: bool => enable_spring,
-        spring_hertz: f32 => set_spring_hertz,
-        spring_damping_ratio: f32 => set_spring_damping_ratio,
+        spring_hertz: f32 => set_spring_hertz [nonnegative],
+        spring_damping_ratio: f32 => set_spring_damping_ratio [nonnegative],
         target_translation: f32 => set_target_translation,
         enable_limit: bool => enable_limit,
         enable_motor: bool => enable_motor,
-        max_motor_force: f32 => set_max_motor_force,
+        max_motor_force: f32 => set_max_motor_force [nonnegative],
         target_motor_speed: f32 => set_target_motor_speed,
     }
     ranges { (lower_translation, upper_translation) => set_limits, }
@@ -229,11 +344,11 @@ joint_component! {
     /// A suspension along frame A's x axis with free or motor-driven rotation.
     WheelJoint: Wheel (WheelJointDef, create_wheel_joint, wheel_joint_mut) {
         enable_spring: bool => enable_spring,
-        spring_hertz: f32 => set_spring_hertz,
-        spring_damping_ratio: f32 => set_spring_damping_ratio,
+        spring_hertz: f32 => set_spring_hertz [nonnegative],
+        spring_damping_ratio: f32 => set_spring_damping_ratio [nonnegative],
         enable_limit: bool => enable_limit,
         enable_motor: bool => enable_motor,
-        max_motor_torque: f32 => set_max_motor_torque,
+        max_motor_torque: f32 => set_max_motor_torque [nonnegative],
         target_motor_speed: f32 => set_target_motor_speed,
     }
     ranges { (lower_translation, upper_translation) => set_limits, }
@@ -242,10 +357,10 @@ joint_component! {
 joint_component! {
     /// Holds two frames together with separate linear and angular stiffness.
     WeldJoint: Weld (WeldJointDef, create_weld_joint, weld_joint_mut) {
-        linear_hertz: f32 => set_linear_hertz,
-        linear_damping_ratio: f32 => set_linear_damping_ratio,
-        angular_hertz: f32 => set_angular_hertz,
-        angular_damping_ratio: f32 => set_angular_damping_ratio,
+        linear_hertz: f32 => set_linear_hertz [nonnegative],
+        linear_damping_ratio: f32 => set_linear_damping_ratio [nonnegative],
+        angular_hertz: f32 => set_angular_hertz [nonnegative],
+        angular_damping_ratio: f32 => set_angular_damping_ratio [nonnegative],
     }
 }
 
@@ -254,14 +369,14 @@ joint_component! {
     MotorJoint: Motor (MotorJointDef, create_motor_joint, motor_joint_mut) {
         linear_velocity: Vec2 => set_linear_velocity,
         angular_velocity: f32 => set_angular_velocity,
-        max_velocity_force: f32 => set_max_velocity_force,
-        max_velocity_torque: f32 => set_max_velocity_torque,
-        linear_hertz: f32 => set_linear_hertz,
-        linear_damping_ratio: f32 => set_linear_damping_ratio,
-        angular_hertz: f32 => set_angular_hertz,
-        angular_damping_ratio: f32 => set_angular_damping_ratio,
-        max_spring_force: f32 => set_max_spring_force,
-        max_spring_torque: f32 => set_max_spring_torque,
+        max_velocity_force: f32 => set_max_velocity_force [nonnegative],
+        max_velocity_torque: f32 => set_max_velocity_torque [nonnegative],
+        linear_hertz: f32 => set_linear_hertz [nonnegative],
+        linear_damping_ratio: f32 => set_linear_damping_ratio [nonnegative],
+        angular_hertz: f32 => set_angular_hertz [nonnegative],
+        angular_damping_ratio: f32 => set_angular_damping_ratio [nonnegative],
+        max_spring_force: f32 => set_max_spring_force [nonnegative],
+        max_spring_torque: f32 => set_max_spring_torque [nonnegative],
     }
 }
 
@@ -274,35 +389,39 @@ joint_component! {
     /// Drives a dynamic character mover along two axes with independent force limits.
     MoverJoint: Mover (MoverJointDef, create_mover_joint, mover_joint_mut) {
         linear_velocity: Vec2 => set_linear_velocity,
-        max_velocity_force: Vec2 => set_max_velocity_force,
+        max_velocity_force: Vec2 => set_max_velocity_force [nonnegative_vec2],
     }
 }
 
 joint_component! {
     /// A dynamic mover's ground spring along frame B's y axis.
     PogoJoint: Pogo (PogoJointDef, create_pogo_joint, pogo_joint_mut) {
-        rest_length: f32 => set_rest_length,
-        spring_hertz: f32 => set_spring_hertz,
-        spring_damping_ratio: f32 => set_spring_damping_ratio,
+        rest_length: f32 => set_rest_length [nonnegative],
+        spring_hertz: f32 => set_spring_hertz [nonnegative],
+        spring_damping_ratio: f32 => set_spring_damping_ratio [nonnegative],
     }
     creation {
         /// Ground normal in world axes. Changing it creates a new native joint.
         normal: Vec2,
         /// Creation-time tension limit in newtons.
-        max_tension_force: f32,
+        max_tension_force: f32 [nonnegative],
         /// Creation-time compression limit in newtons.
-        max_compression_force: f32,
+        max_compression_force: f32 [nonnegative],
         /// Optional initial warm-start impulse.
         impulse: f32,
         /// Optional initial spring velocity.
         velocity: f32,
+    }
+    validate(joint) {
+        (joint.spring_hertz == 0.0 || native(joint.normal).normalize_or_zero() != boxdd::Vec2::ZERO)
+            => "an active pogo spring needs a nonzero normal"
     }
 }
 
 joint_component! {
     /// Restricts translation along either axis of frame A.
     MotionLockJoint: MotionLock (MotionLockJointDef, create_motion_lock_joint, motion_lock_joint_mut) {}
-    locks { lock_linear_x => 0, lock_linear_y => 1, }
+    locks { lock_linear_x, lock_linear_y, }
 }
 
 fn remove_joint<J: JointComponent>(mut world: DeferredWorld, context: HookContext) {
@@ -319,15 +438,22 @@ fn remove_joint<J: JointComponent>(mut world: DeferredWorld, context: HookContex
 
 pub(crate) fn prepare_joints<J: JointComponent>(
     mut physics: ResMut<BoxddPhysicsWorld>,
-    changed: Query<Entity, Changed<J>>,
-    joints: Query<&J>,
-    mut applied: Local<EntityHashMap<J>>,
+    changed: Query<Entity, (Changed<J>, Without<Disabled>)>,
+    joints: Query<(Entity, &J), Without<Disabled>>,
+    mut state: Local<(Option<WorldToken>, EntityHashMap<J>)>,
 ) {
     let (world, links) = physics.parts_mut();
+    let (token, applied) = &mut *state;
     let mut dirty = links.dirty_joints.remove(&J::KIND).unwrap_or_default();
-    dirty.extend(changed.iter());
+    if *token == Some(world.token()) {
+        dirty.extend(changed.iter());
+    } else {
+        *token = Some(world.token());
+        applied.clear();
+        dirty.extend(joints.iter().map(|(entity, _)| entity));
+    }
     for entity in dirty {
-        let Ok(joint) = joints.get(entity) else {
+        let Ok((_, joint)) = joints.get(entity) else {
             applied.remove(&entity);
             continue;
         };
@@ -353,13 +479,7 @@ pub(crate) fn prepare_joints<J: JointComponent>(
             }
             joint.patch(world, id, old)
         } else {
-            let base = JointBase::new(body_a.id, body_b.id)
-                .local_frames(config.frame_a.native(), config.frame_b.native())
-                .collide_connected(config.collide_connected)
-                .constraint_tuning(config.tuning)
-                .force_threshold(config.force_threshold)
-                .torque_threshold(config.torque_threshold);
-            joint.create(world, base).map(|id| {
+            joint.create(world, body_a.id, body_b.id).map(|id| {
                 links.destroy_joint(world, entity, J::KIND);
                 links.joints.insert(key, id);
                 links.joint_entities.insert(id, key);

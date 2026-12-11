@@ -109,6 +109,10 @@ fn controls_are_bidirectional_and_gravity_does_not_reset_initial_velocity() {
 
 #[test]
 fn applies_persistent_forces_and_consumes_impulses_once() {
+    assert_eq!(LinearImpulse::default(), LinearImpulse::new(Vec2::ZERO));
+    assert_eq!(AngularImpulse::default(), AngularImpulse::new(0.0));
+    assert!(!LinearImpulse::new_sleeping(Vec2::X).wake);
+    assert!(!AngularImpulse::new_sleeping(1.0).wake);
     let mut app = App::new();
     app.add_plugins(BoxddPhysicsPlugin::default().with_gravity(Vec2::ZERO));
     let entity = app
@@ -152,6 +156,68 @@ fn applies_persistent_forces_and_consumes_impulses_once() {
         app.world().get::<AngularVelocity>(entity).unwrap().0,
         second_spin
     );
+}
+
+#[test]
+fn invalid_body_settings_use_creation_defaults_and_preserve_applied_tuning() {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default());
+    let invalid = BodySettings {
+        gravity_scale: f32::NAN,
+        linear_damping: -1.0,
+        angular_damping: f32::INFINITY,
+        ..Default::default()
+    };
+    let actor = app.world_mut().spawn((RigidBody::Dynamic, invalid)).id();
+    step(&mut app, 1);
+    let id = physics(&app).entity_body(actor).unwrap();
+    let check = |app: &App, settings: BodySettings| {
+        let world = physics(app).world();
+        let body = world.body(id).unwrap();
+        assert_eq!(body.gravity_scale(), settings.gravity_scale);
+        assert_eq!(body.linear_damping(), settings.linear_damping);
+        assert_eq!(body.angular_damping(), settings.angular_damping);
+        assert_eq!(body.is_bullet(), settings.bullet);
+    };
+    check(&app, BodySettings::default());
+
+    let first = BodySettings {
+        gravity_scale: -0.5,
+        linear_damping: 2.0,
+        angular_damping: 3.0,
+        ..Default::default()
+    };
+    app.world_mut().entity_mut(actor).insert(first);
+    step(&mut app, 1);
+    check(&app, first);
+
+    let revised = BodySettings {
+        gravity_scale: 2.0,
+        linear_damping: 4.0,
+        bullet: true,
+        ..first
+    };
+    for invalid in [
+        BodySettings {
+            gravity_scale: f32::NAN,
+            ..revised
+        },
+        BodySettings {
+            linear_damping: -1.0,
+            ..revised
+        },
+        BodySettings {
+            angular_damping: f32::INFINITY,
+            ..revised
+        },
+    ] {
+        app.world_mut().entity_mut(actor).insert(invalid);
+        step(&mut app, 1);
+        check(&app, first);
+    }
+    app.world_mut().entity_mut(actor).insert(revised);
+    step(&mut app, 1);
+    check(&app, revised);
 }
 
 #[test]

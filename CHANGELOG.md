@@ -12,11 +12,17 @@ The format is based on Keep a Changelog, and this project follows Semantic Versi
 ### 0.7 Breaking Changes
 
 - Build pinned Box2D 3.3-dev (`1b7aa84`) from unmodified upstream sources and refreshed single- and double-precision bindings.
-- Create worlds directly through `World::new` or `World::default`. `Foundation` is removed. Worlds are `Send` and `!Sync`, with `&World` reads and `&mut World` mutations.
-- Support all ten joint types. Add pull-model task batches with `World::step_with`, chain building, buoyancy, and `World::state_hash`.
+- Create worlds directly through `World::try_new`, `World::new`, or `World::default`. `Foundation` is removed. Worlds are `Send` and `!Sync`, with `&World` reads and `&mut World` mutations.
+- Support all ten joint types. Update motion locks through `lock_linear_x` and `lock_linear_y`. Add pull-model task batches with `World::step_with`, fallible `compute_chains`, buoyancy, and `World::state_hash`.
 - Keep snapshot, recording, and replay in the raw FFI layer. Safe Rust users must replace the 0.6 persistence and replay APIs before upgrading.
 - Build WebAssembly for `wasm32-unknown-unknown` as a single module with live Rust callbacks. Node smoke tests verify zero imports and callback execution in both precisions.
 - Remove Emscripten and signed prebuilt provider workflows. Replace them with vendored builds, the four-command `xtask`, and a static documentation page.
+- `bevy_boxdd` replaces the non-send context with `BoxddPhysicsWorld`, handle components with resource lookups, and joint descriptors with typed components. Collider rectangles take full dimensions, and the fixed schedule uses `Prepare`, `Rebase`, `Step`, and `Writeback`. [Bevy migration guide](bevy_boxdd/MIGRATION.md)
+- `ChainCollider::from_polygons` returns `Result` and `JointConfig::at_world_anchor` takes a `BoxddWorldRead` guard. Default impulses wake the body. Physics gizmos use `BoxddGizmoConfigGroup`.
+
+### Fixed
+
+- `bevy_boxdd` detects nested reads on the same thread, rebuilds the scene when its physics resource is replaced, and removes native bindings for disabled entities. It rejects invalid tuning before native updates and retains absolute positions in spatial messages and unattached effect volumes across rebases.
 
 ## [0.6.0] - 2026-08-09
 
@@ -186,8 +192,8 @@ development snapshot at
 ### Migration Notes
 
 - This release intentionally provides no compatibility shims for obsolete 0.5 semantics.
-- Follow [`bevy_boxdd/MIGRATION.md`](bevy_boxdd/MIGRATION.md) for API-by-API replacements,
-  unsupported boundaries, provider selection, persistence, and Bevy world-origin migration.
+- See the migration guide for API-by-API replacements, unsupported boundaries, provider selection,
+  persistence, and Bevy world-origin migration. [Bevy 0.6.0 migration guide](https://github.com/Latias94/boxdd/blob/v0.6.0/bevy_boxdd/MIGRATION.md)
 
 ## [0.5.0] - 2026-07-06
 

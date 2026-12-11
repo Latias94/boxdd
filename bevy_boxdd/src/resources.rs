@@ -1,6 +1,7 @@
 //! The physics resource and ECS-to-Box2D identity mappings.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap},
     ops::Deref,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -16,6 +17,11 @@ use crate::{
     math::{native, project},
 };
 
+thread_local! {
+    // The shared resource borrow keeps this address stable for the lifetime of its guard.
+    static HELD_WORLDS: RefCell<Vec<*const Mutex<World>>> = const { RefCell::new(Vec::new()) };
+}
+
 /// A shared Bevy resource owning a single Box2D simulation.
 ///
 /// Box2D's Rust world is `Send + !Sync`. Shared callers serialize native access through a
@@ -25,7 +31,7 @@ pub struct BoxddPhysicsWorld {
     native: Mutex<World>,
     pub(crate) links: Links,
     pub(crate) origin: Position,
-    pub(crate) origin_initialized: bool,
+    pub(crate) needs_full_sync: bool,
     native_edited: bool,
 }
 
@@ -35,15 +41,32 @@ impl BoxddPhysicsWorld {
             native: Mutex::new(World::new(def)),
             links: Links::default(),
             origin: Position::ZERO,
-            origin_initialized: false,
+            needs_full_sync: true,
             native_edited: false,
         }
     }
 
-    /// Borrows the native world for inspection or queries. Drop the guard before taking another
-    /// native read guard on this resource. Identity and coordinate lookups can run under the guard.
+    /// Borrows the world for native inspection and Bevy-space queries. A reader on another
+    /// thread waits for the current guard to be released.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this thread already holds a read guard for this resource. Run queries through
+    /// that guard or drop it before borrowing the world again.
     pub fn world(&self) -> BoxddWorldRead<'_> {
-        BoxddWorldRead(self.native.lock().unwrap_or_else(PoisonError::into_inner))
+        let key = std::ptr::from_ref(&self.native);
+        HELD_WORLDS.with(|held| {
+            assert!(
+                !held.borrow().contains(&key),
+                "BoxddPhysicsWorld read guard is already held on this thread; drop the guard or run queries through the guard"
+            );
+        });
+        let native = self.native.lock().unwrap_or_else(PoisonError::into_inner);
+        HELD_WORLDS.with(|held| held.borrow_mut().push(key));
+        BoxddWorldRead {
+            native,
+            physics: self,
+        }
     }
 
     /// Gives exclusive access to native methods. The next `Prepare` recreates any ECS objects
@@ -184,14 +207,79 @@ impl Default for BoxddPhysicsWorld {
     }
 }
 
-/// Scoped shared access to the native world. Supports `&World` methods through `Deref`.
-pub struct BoxddWorldRead<'a>(MutexGuard<'a, World>);
+/// Scoped shared access to the world, its entity mappings, and Bevy-space queries.
+/// Use [`Self::raw`] to call a native query with the same name as a Bevy-space query.
+pub struct BoxddWorldRead<'a> {
+    native: MutexGuard<'a, World>,
+    pub(crate) physics: &'a BoxddPhysicsWorld,
+}
+
+impl BoxddWorldRead<'_> {
+    /// The native world borrowed under this guard.
+    pub fn raw(&self) -> &World {
+        &self.native
+    }
+
+    pub fn entity_body(&self, entity: Entity) -> Option<BodyId> {
+        self.physics.entity_body(entity)
+    }
+
+    pub fn body_entity(&self, id: BodyId) -> Option<Entity> {
+        self.physics.body_entity(id)
+    }
+
+    pub fn shape_entity(&self, id: ShapeId) -> Option<Entity> {
+        self.physics.shape_entity(id)
+    }
+
+    pub fn entity_shape(&self, entity: Entity) -> Option<ShapeId> {
+        self.physics.entity_shape(entity)
+    }
+
+    pub fn joint_entity(&self, id: JointId) -> Option<Entity> {
+        self.physics.joint_entity(id)
+    }
+
+    pub fn entity_joint(&self, entity: Entity, kind: JointType) -> Option<JointId> {
+        self.physics.entity_joint(entity, kind)
+    }
+
+    pub fn chain_entity(&self, id: ChainId) -> Option<Entity> {
+        self.physics.chain_entity(id)
+    }
+
+    pub fn entity_chain(&self, entity: Entity) -> Option<ChainId> {
+        self.physics.entity_chain(entity)
+    }
+
+    /// Converts a Bevy-local point to absolute native coordinates.
+    pub fn to_world(&self, point: Vec2) -> Position {
+        self.physics.to_world(point)
+    }
+
+    /// Projects an absolute native point into the current Bevy frame.
+    pub fn to_local(&self, point: Position) -> Vec2 {
+        self.physics.to_local(point)
+    }
+}
 
 impl Deref for BoxddWorldRead<'_> {
     type Target = World;
 
     fn deref(&self) -> &World {
-        &self.0
+        self.raw()
+    }
+}
+
+impl Drop for BoxddWorldRead<'_> {
+    fn drop(&mut self) {
+        let key = std::ptr::from_ref(&self.physics.native);
+        let _ = HELD_WORLDS.try_with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(index) = held.iter().position(|&world| world == key) {
+                held.swap_remove(index);
+            }
+        });
     }
 }
 
@@ -209,7 +297,6 @@ pub(crate) struct Links {
     pub dirty_bodies: BTreeSet<Entity>,
     pub dirty_colliders: BTreeSet<Entity>,
     pub dirty_joints: HashMap<JointType, BTreeSet<Entity>>,
-    pub pose_input_tick: Tick,
     pub velocity_input_tick: Tick,
 }
 

@@ -24,7 +24,7 @@ include = [
 [features]
 default = []
 double-precision = ["boxdd/double-precision"]
-gizmos = ["dep:bevy_gizmos", "dep:bevy_color"]
+gizmos = ["dep:bevy_gizmos", "dep:bevy_color", "dep:bevy_reflect"]
 
 [dependencies]
 boxdd.workspace = true
@@ -35,4 +35,5 @@ bevy_time.workspace = true
 bevy_transform.workspace = true
 bevy_gizmos = { workspace = true, optional = true }
 bevy_color = { workspace = true, optional = true }
+bevy_reflect = { version = "0.19.0", optional = true }
 log.workspace = true

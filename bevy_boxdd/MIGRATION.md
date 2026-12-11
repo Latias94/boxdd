@@ -13,8 +13,12 @@
 | `TransformSyncMode` | Edit poses before `Prepare` and read the simulated `Transform` after `Writeback` |
 | `BoxddPhysicsSet::Validate`, `Reconcile`, and the intermediate synchronization sets | `Prepare`, `Rebase`, `Step`, and `Writeback` |
 
-Use local anchors when creating joint entities. For a world-space anchor, call `JointConfig::at_world_anchor` after the two bodies have been prepared. Use `MotionLockJoint` for per-axis linear locks and `BodySettings::fixed_rotation` to lock a body's rotation.
+Use local anchors when creating joint entities. For a Bevy-space anchor, call `JointConfig::at_world_anchor(&physics.world(), ...)` after both bodies have been prepared. Use `MotionLockJoint` for per-axis linear locks and `BodySettings::fixed_rotation` to lock a body's rotation. Joint components remap body entities when cloned with Bevy's entity mapper.
 
-The snapshot ticket queue and restore messages have been removed. Save game state using application-owned ECS data. Use `world()` for scoped access to the `boxdd::World` and `world_mut()` for exclusive access.
+Save game state using application-owned ECS data in place of the removed snapshot ticket queue and restore messages. Use `world()` to take a scoped `BoxddWorldRead` and `world_mut()` for exclusive native access. Run Bevy-space queries through the guard while it is live. Use `.raw()` for native queries such as `cast_ray_closest` that share a name with a Bevy-space query.
 
 Velocity components carry both authored input and simulation output. Write a new value to set velocity once. Use `ExternalForce` or `ExternalTorque` for a persistent force. To access render-independent debug geometry, call `debug_draw_collect` from a shared resource borrow.
+
+Propagate the `Result` from `ChainCollider::from_polygons` before unpacking the status and contours. Open chains accept two or more points, and closed loops accept three or more counterclockwise points. Default impulses wake the body. Set `wake` to `false` or use `new_sleeping` for an impulse that only applies when the body is awake.
+
+Use `local_transform(origin)` and `local_point(origin)` on spatial messages to project the recorded absolute coordinates into your current frame. Move gizmo visibility and line settings to `BoxddGizmoConfigGroup` in Bevy's `GizmoConfigStore`.

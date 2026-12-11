@@ -24,7 +24,7 @@ pub use boxdd;
 pub use components::*;
 pub use effects::*;
 #[cfg(feature = "gizmos")]
-pub use gizmos::BoxddDebugDrawPlugin;
+pub use gizmos::{BoxddDebugDrawPlugin, BoxddGizmoConfigGroup, BoxddGizmoOptions};
 pub use joints::*;
 pub use messages::*;
 pub use origin::*;

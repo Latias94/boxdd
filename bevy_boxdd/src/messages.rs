@@ -4,7 +4,7 @@ use bevy_ecs::{prelude::*, system::SystemParam};
 use bevy_math::Vec2;
 use bevy_time::{Fixed, Time};
 use bevy_transform::components::Transform;
-use boxdd::{BodyId, ContactId, JointId, ShapeId};
+use boxdd::{BodyId, ContactId, JointId, Position, ShapeId, WorldTransform};
 
 use crate::{
     BoxddPhysicsWorld, BoxddStepSettings,
@@ -40,8 +40,20 @@ impl BoxddEventInterests {
 pub struct BoxddBodyMoveMessage {
     pub body_id: BodyId,
     pub entity: Option<Entity>,
+    /// The pose in the Bevy frame active when this message was emitted.
     pub transform: Transform,
+    /// The absolute Box2D pose at emission.
+    pub world_transform: WorldTransform,
+    /// The absolute origin of [`Self::transform`].
+    pub origin: Position,
     pub fell_asleep: bool,
+}
+
+impl BoxddBodyMoveMessage {
+    /// Projects the recorded pose into the Bevy frame at `origin`.
+    pub fn local_transform(&self, origin: Position) -> Transform {
+        pose(self.world_transform, origin)
+    }
 }
 
 #[derive(Message, Copy, Clone, Debug, PartialEq, Eq)]
@@ -70,9 +82,21 @@ pub struct BoxddContactHitMessage {
     pub entity_a: Option<Entity>,
     pub entity_b: Option<Entity>,
     pub contact_id: ContactId,
+    /// The hit point in the Bevy frame active when this message was emitted.
     pub point: Vec2,
+    /// The absolute Box2D hit point.
+    pub world_point: Position,
+    /// The absolute origin of [`Self::point`].
+    pub origin: Position,
     pub normal: Vec2,
     pub approach_speed: f32,
+}
+
+impl BoxddContactHitMessage {
+    /// Projects the recorded hit into the Bevy frame at `origin`.
+    pub fn local_point(&self, origin: Position) -> Vec2 {
+        project(self.world_point, origin)
+    }
 }
 
 #[derive(Message, Copy, Clone, Debug, PartialEq, Eq)]
@@ -129,6 +153,8 @@ pub(crate) fn step(
                     body_id: event.body_id,
                     entity: links.body_entities.get(&event.body_id).copied(),
                     transform: pose(event.transform, origin),
+                    world_transform: event.transform,
+                    origin,
                     fell_asleep: event.fell_asleep,
                 }
             }));
@@ -164,6 +190,8 @@ pub(crate) fn step(
                 entity_a: live_shape(event.shape_a),
                 entity_b: live_shape(event.shape_b),
                 point: project(event.point, origin),
+                world_point: event.point,
+                origin,
                 normal: bevy(event.normal),
                 approach_speed: event.approach_speed,
             }));

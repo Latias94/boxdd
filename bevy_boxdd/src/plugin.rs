@@ -1,9 +1,10 @@
 //! Fixed update scheduling and world creation.
 
 use bevy_app::{App, FixedUpdate, Plugin};
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity_disabling::Disabled, prelude::*};
 use bevy_math::Vec2;
 use bevy_time::{Fixed, Time};
+use bevy_transform::components::Transform;
 use boxdd::WorldDef;
 
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     joints::{self, *},
     math::native,
     messages::{self, *},
-    origin::{self, BoxddWorldOrigin},
+    origin::{self, BoxddWorldOrigin, VolumeCenters},
     resources::BoxddPhysicsWorld,
 };
 
@@ -20,7 +21,7 @@ use crate::{
 pub enum BoxddPhysicsSet {
     /// Synchronize ECS changes and apply forces and impulses.
     Prepare,
-    /// Commit a requested origin change before publishing results in the new frame.
+    /// Track effect centers and commit a requested origin change before stepping.
     Rebase,
     /// Advance Box2D and publish enabled messages.
     Step,
@@ -66,7 +67,8 @@ impl BoxddPhysicsPlugin {
         self
     }
 
-    /// Configures the process-wide Box2D length scale. Set it before the first world is created.
+    /// Configures the process-wide length scale before Box2D initializes. An existing runtime
+    /// can be shared when its length scale matches `units`.
     pub const fn with_length_units_per_meter(mut self, units: f32) -> Self {
         self.length_units_per_meter = Some(units);
         self
@@ -81,10 +83,10 @@ impl BoxddPhysicsPlugin {
 impl Plugin for BoxddPhysicsPlugin {
     fn build(&self, app: &mut App) {
         if let Some(units) = self.length_units_per_meter
+            && let Err(error) = boxdd::set_length_units_per_meter(units)
             && units != boxdd::length_units_per_meter()
         {
-            boxdd::set_length_units_per_meter(units)
-                .expect("configure Box2D length units before creating any worlds");
+            panic!("configure Box2D length units before initializing Box2D: {error}");
         }
         let mut def = WorldDef::default();
         if let Some(gravity) = self.gravity {
@@ -101,6 +103,7 @@ impl Plugin for BoxddPhysicsPlugin {
             .insert_resource(self.settings)
             .init_resource::<Time<Fixed>>()
             .init_resource::<BoxddEventInterests>()
+            .init_resource::<VolumeCenters>()
             .add_message::<BoxddBodyMoveMessage>()
             .add_message::<BoxddContactBeginMessage>()
             .add_message::<BoxddContactEndMessage>()
@@ -108,7 +111,10 @@ impl Plugin for BoxddPhysicsPlugin {
             .add_message::<BoxddSensorBeginMessage>()
             .add_message::<BoxddSensorEndMessage>()
             .add_message::<BoxddJointMessage>()
-            .add_observer(bodies::parent_removed);
+            .add_observer(bodies::parent_removed)
+            .add_observer(entity_disabled)
+            .add_observer(entity_enabled)
+            .add_observer(transform_removed);
         if let Some(interests) = self.event_interests {
             app.insert_resource(interests);
         }
@@ -149,5 +155,41 @@ impl Plugin for BoxddPhysicsPlugin {
             FixedUpdate,
             bodies::writeback.in_set(BoxddPhysicsSet::Writeback),
         );
+    }
+}
+
+fn entity_disabled(event: On<Add, Disabled>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
+    let Some(mut physics) = physics else {
+        return;
+    };
+    physics.remove_body(event.entity);
+    let (world, links) = physics.parts_mut();
+    colliders::destroy_shape(world, links, event.entity);
+    colliders::destroy_chain(world, links, event.entity);
+    for kind in JOINT_TYPES {
+        links.destroy_joint(world, event.entity, kind);
+    }
+}
+
+fn entity_enabled(event: On<Remove, Disabled>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
+    let Some(mut physics) = physics else {
+        return;
+    };
+    physics.links.dirty_bodies.insert(event.entity);
+    physics.links.dirty_colliders.insert(event.entity);
+    for kind in JOINT_TYPES {
+        physics
+            .links
+            .dirty_joints
+            .entry(kind)
+            .or_default()
+            .insert(event.entity);
+    }
+}
+
+fn transform_removed(event: On<Remove, Transform>, physics: Option<ResMut<BoxddPhysicsWorld>>) {
+    if let Some(mut physics) = physics {
+        physics.remove_body(event.entity);
+        physics.links.dirty_colliders.insert(event.entity);
     }
 }
