@@ -11,6 +11,8 @@ joint_definition! {
     /// Drive a dynamic character mover separately along the two axes.
     MoverJointDef(b2MoverJointDef, b2DefaultMoverJointDef);
     create_mover_joint => b2CreateMoverJoint;
+    axis;
+    track(joints_without_draw_extras);
     {
         /// Target linear velocity.
         linear_velocity: Vec2 => linearVelocity,

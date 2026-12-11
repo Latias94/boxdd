@@ -1,38 +1,23 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 
 use super::*;
-use crate::{BodyId, Circle, Polygon, Rot, WorldDef};
+use crate::{BodyDef, BodyId, BodyType, Circle, Filter, Polygon, Rot, ShapeDef, WorldDef};
 
-pub(crate) fn make_body(
-    world: &mut World,
-    position: impl Into<Position>,
-    body_type: ffi::b2BodyType,
-) -> BodyId {
-    let mut def = unsafe { ffi::b2DefaultBodyDef() };
-    def.position = position.into().into();
-    def.type_ = body_type;
-    world.wrap_body(unsafe { ffi::b2CreateBody(world.raw(), &def) })
+fn make_body(world: &mut World, position: impl Into<Position>, body_type: BodyType) -> BodyId {
+    world.create_body(BodyDef::default().body_type(body_type).position(position))
 }
 
 fn make_circle(world: &mut World, body: BodyId, category: u64) -> ShapeId {
-    let mut def = unsafe { ffi::b2DefaultShapeDef() };
-    def.filter.categoryBits = category;
-    let circle = Circle::unit(1.0);
-    world.wrap_shape(unsafe { ffi::b2CreateCircleShape(body.into_raw(), &def, &circle.into()) })
+    let def = ShapeDef::default().filter(Filter::default().category_bits(category));
+    world
+        .create_circle_shape(body, def, Circle::unit(1.0))
+        .unwrap()
 }
 
 fn circles(origin: Position) -> (World, ShapeId, ShapeId) {
     let mut world = World::new(WorldDef::default());
-    let static_body = make_body(
-        &mut world,
-        origin + 2.0 * Vec2::X,
-        ffi::b2BodyType_b2_staticBody,
-    );
-    let dynamic_body = make_body(
-        &mut world,
-        origin + 6.0 * Vec2::X,
-        ffi::b2BodyType_b2_dynamicBody,
-    );
+    let static_body = make_body(&mut world, origin + 2.0 * Vec2::X, BodyType::Static);
+    let dynamic_body = make_body(&mut world, origin + 6.0 * Vec2::X, BodyType::Dynamic);
     let near = make_circle(&mut world, static_body, 0b01);
     let far = make_circle(&mut world, dynamic_body, 0b10);
     (world, near, far)
@@ -71,6 +56,55 @@ fn world_overlap_filter_and_proxy_geometry() {
         [near]
     );
     assert!(world.overlap_shape_all(corner, &proxy, filter).is_empty());
+}
+
+#[test]
+fn spatial_callbacks_can_inspect_shapes_and_bodies() {
+    let (world, near, far) = circles(Position::ZERO);
+    let filter = QueryFilter::all();
+    let translation = 10.0 * Vec2::X;
+    let bounds = Aabb::new([0.0, -2.0], [8.0, 2.0]);
+    let probe = ShapeProxy::from_circle(&Circle::unit(0.25));
+    let inspect = |id| {
+        assert!(world.is_shape_valid(id));
+        let shape = world.shape(id).unwrap();
+        let body = world.body(shape.body_id()).unwrap();
+        assert_eq!(shape.body().id(), body.id());
+        assert_eq!(body.shapes(), [id]);
+        assert!(world.gravity().is_finite());
+    };
+    let mut ray_hits = Vec::new();
+    world.cast_ray(Position::ZERO, translation, filter, |hit| {
+        inspect(hit.shape_id);
+        ray_hits.push(hit.shape_id);
+        CastControl::Continue
+    });
+    assert_eq!(ray_hits, [near, far]);
+
+    let overlaps = world.overlap_aabb(Position::ZERO, bounds, filter, |id| {
+        inspect(id);
+        true
+    });
+    assert_eq!(overlaps.leaf_visits, 2);
+    world.overlap_shape(2.0 * Vec2::X, &probe, filter, |id| {
+        inspect(id);
+        true
+    });
+    world.cast_shape(Position::ZERO, &probe, translation, filter, |hit| {
+        inspect(hit.shape_id);
+        CastControl::Continue
+    });
+    let mover = Capsule::new([1.5, 1.2], [6.5, 1.2], 0.5);
+    world.collide_mover(Position::ZERO, &mover, filter, |id, _| {
+        inspect(id);
+        true
+    });
+    assert_eq!(
+        world
+            .collide_mover_all(Position::ZERO, &mover, filter)
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -169,21 +203,27 @@ fn world_ray_controls_and_closest_stats() {
 }
 
 #[test]
-fn continuing_after_a_clip_preserves_it_across_body_types() {
+fn invalid_clip_values_cannot_extend_a_cast_to_another_body_type() {
     let (mut world, _, far) = circles(Position::ZERO);
-    let body = make_body(&mut world, [4.0_f32, 0.0], ffi::b2BodyType_b2_staticBody);
+    let body = make_body(&mut world, [4.0_f32, 0.0], BodyType::Static);
     make_circle(&mut world, body, 1);
-    let mut seen = Vec::new();
-    world.cast_ray(Position::ZERO, [10.0, 0.0], QueryFilter::all(), |hit| {
-        seen.push(hit.shape_id);
-        if seen.len() == 1 {
-            CastControl::Clip(0.4)
-        } else {
-            CastControl::Continue
-        }
-    });
-    assert_eq!(seen.len(), 2);
-    assert!(!seen.contains(&far));
+    for continuation in [
+        CastControl::Continue,
+        CastControl::Clip(f32::NAN),
+        CastControl::Clip(100.0),
+    ] {
+        let mut seen = Vec::new();
+        world.cast_ray(Position::ZERO, [10.0, 0.0], QueryFilter::all(), |hit| {
+            seen.push(hit.shape_id);
+            if seen.len() == 1 {
+                CastControl::Clip(0.4)
+            } else {
+                continuation
+            }
+        });
+        assert_eq!(seen.len(), 2);
+        assert!(!seen.contains(&far));
+    }
 }
 
 #[test]
@@ -254,6 +294,73 @@ fn mover_cast_collision_and_plane_solver() {
     world.collide_mover_into(Position::ZERO, &mover, filter, &mut collisions);
     assert!(collisions.is_empty());
     assert_eq!(collisions.capacity(), capacity);
+}
+
+#[test]
+fn mover_and_plane_solver_reject_invalid_inputs() {
+    let (world, _, _) = circles(Position::ZERO);
+    let filter = QueryFilter::all();
+    let invalid_center = Capsule::new([f32::NAN, 0.0], Vec2::Y, 0.5);
+    let negative_radius = Capsule::new(Vec2::ZERO, Vec2::Y, -0.5);
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            world.cast_mover(Position::ZERO, &invalid_center, Vec2::X, filter)
+        }))
+        .is_err()
+    );
+    for mover in [invalid_center, negative_radius] {
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                world.collide_mover_all(Position::ZERO, &mover, filter)
+            }))
+            .is_err()
+        );
+    }
+    let plane = CollisionPlane::rigid(Plane::new(Vec2::Y, 0.0));
+    for invalid in [
+        CollisionPlane {
+            push_limit: -1.0,
+            ..plane
+        },
+        CollisionPlane {
+            plane: Plane::new(Vec2::Y, f32::NAN),
+            ..plane
+        },
+    ] {
+        assert!(catch_unwind(|| solve_planes(Vec2::Y, &mut [invalid])).is_err());
+    }
+    assert!(catch_unwind(|| solve_planes([f32::NAN, 0.0], &mut [plane])).is_err());
+    assert!(catch_unwind(|| clip_vector([f32::INFINITY, 0.0], &[plane])).is_err());
+}
+
+#[cfg(feature = "double-precision")]
+#[test]
+fn broad_phase_queries_reject_an_origin_that_narrows_to_infinity() {
+    let world = World::default();
+    let origin = Position::new(1.0e40, 0.0);
+    let filter = QueryFilter::all();
+    let proxy = ShapeProxy::from_circle(&Circle::unit(0.5));
+    let mover = Capsule::new(Vec2::ZERO, Vec2::Y, 0.5);
+    let aabb = Aabb::new(-Vec2::X, Vec2::Y);
+    for query in [
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(world.overlap_aabb_all(origin, aabb, filter))
+        })),
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(world.overlap_shape_all(origin, &proxy, filter))
+        })),
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(world.cast_ray_all(origin, Vec2::X, filter))
+        })),
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(world.cast_shape_all(origin, &proxy, Vec2::X, filter))
+        })),
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(world.collide_mover_all(origin, &mover, filter))
+        })),
+    ] {
+        assert!(query.is_err());
+    }
 }
 
 #[test]

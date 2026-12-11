@@ -5,7 +5,7 @@ mod callbacks;
 pub mod extras;
 
 use core::cell::Cell;
-use core::marker::PhantomData;
+use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use boxdd_sys::ffi;
@@ -17,6 +17,7 @@ use crate::dynamic_tree::valid_tree_capacity;
 use crate::error::{Error, Result};
 use crate::id::{BodyId, ChainId, ContactId, JointId, ShapeId, WorldToken};
 use crate::math::{Aabb, Vec2, is_non_negative};
+use crate::tuning::{ContactTuning, max_soft_step_duration};
 
 use callbacks::WorldCallbacks;
 
@@ -155,9 +156,9 @@ pub struct WorldDef {
     /// Maximum overlap resolution push speed (m/s).
     pub contact_speed: f32,
     /// Maximum linear body speed (m/s).
-    pub maximum_linear_speed: f32,
+    pub max_linear_speed: f32,
     /// Allow bodies to sleep when at rest.
-    pub enable_sleep: bool,
+    pub enable_sleeping: bool,
     /// Enable continuous collision detection (CCD).
     pub enable_continuous: bool,
     /// Number of workers (`1..=MAX_WORKERS`). On `wasm32`, clamped to `1`.
@@ -179,8 +180,8 @@ impl Default for WorldDef {
             contact_hertz: raw.contactHertz,
             contact_damping_ratio: raw.contactDampingRatio,
             contact_speed: raw.contactSpeed,
-            maximum_linear_speed: raw.maximumLinearSpeed,
-            enable_sleep: raw.enableSleep,
+            max_linear_speed: raw.maximumLinearSpeed,
+            enable_sleeping: raw.enableSleep,
             enable_continuous: raw.enableContinuous,
             worker_count: raw.workerCount.max(1) as u32,
             capacity: WorldCapacity::from(raw.capacity),
@@ -226,24 +227,41 @@ impl WorldDef {
 
     #[inline]
     #[must_use]
-    pub const fn contact_tuning(mut self, hertz: f32, damping_ratio: f32, push_speed: f32) -> Self {
+    pub const fn contact_tuning(self, tuning: ContactTuning) -> Self {
+        self.contact_hertz(tuning.hertz)
+            .contact_damping_ratio(tuning.damping_ratio)
+            .contact_speed(tuning.push_speed)
+    }
+
+    #[must_use]
+    pub const fn contact_hertz(mut self, hertz: f32) -> Self {
         self.contact_hertz = hertz;
+        self
+    }
+
+    #[must_use]
+    pub const fn contact_damping_ratio(mut self, damping_ratio: f32) -> Self {
         self.contact_damping_ratio = damping_ratio;
+        self
+    }
+
+    #[must_use]
+    pub const fn contact_speed(mut self, push_speed: f32) -> Self {
         self.contact_speed = push_speed;
         self
     }
 
     #[inline]
     #[must_use]
-    pub const fn maximum_linear_speed(mut self, speed: f32) -> Self {
-        self.maximum_linear_speed = speed;
+    pub const fn max_linear_speed(mut self, speed: f32) -> Self {
+        self.max_linear_speed = speed;
         self
     }
 
     #[inline]
     #[must_use]
-    pub const fn enable_sleep(mut self, flag: bool) -> Self {
-        self.enable_sleep = flag;
+    pub const fn enable_sleeping(mut self, flag: bool) -> Self {
+        self.enable_sleeping = flag;
         self
     }
 
@@ -280,8 +298,8 @@ impl WorldDef {
         raw.contactHertz = self.contact_hertz;
         raw.contactDampingRatio = self.contact_damping_ratio;
         raw.contactSpeed = self.contact_speed;
-        raw.maximumLinearSpeed = self.maximum_linear_speed;
-        raw.enableSleep = self.enable_sleep;
+        raw.maximumLinearSpeed = self.max_linear_speed;
+        raw.enableSleep = self.enable_sleeping;
         raw.enableContinuous = self.enable_continuous;
         raw.workerCount = clamp_worker_count(self.worker_count);
         raw.capacity = self.capacity.into();
@@ -302,10 +320,6 @@ fn clamp_worker_count(count: u32) -> i32 {
     }
 }
 
-fn valid_contact_tuning(hertz: f32, damping_ratio: f32, push_speed: f32) -> bool {
-    is_non_negative(hertz) && is_non_negative(damping_ratio) && is_non_negative(push_speed)
-}
-
 fn step_sub_steps(time_step: f32, sub_steps: i32) -> Option<i32> {
     if !is_non_negative(time_step) {
         return None;
@@ -317,7 +331,10 @@ fn step_sub_steps(time_step: f32, sub_steps: i32) -> Option<i32> {
         let count = sub_steps as f32;
         let sub_step = time_step / count;
         // Box2D computes inv_h as count * inv_dt instead of taking the reciprocal of h.
-        if !sub_step.recip().is_finite() || !(count * time_step.recip()).is_finite() {
+        if sub_step > max_soft_step_duration()
+            || !sub_step.recip().is_finite()
+            || !(count * time_step.recip()).is_finite()
+        {
             return None;
         }
     }
@@ -426,6 +443,7 @@ impl From<ffi::b2Counters> for Counters {
 
 /// Informational classification for a pull-model step task.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TaskType {
     Pairs,
     Collide,
@@ -467,20 +485,21 @@ pub struct StepTask<'a> {
 // arbitrary worker threads while the owning `World` is borrowed exclusively for the duration `'a`.
 unsafe impl Send for StepTask<'_> {}
 
+impl fmt::Debug for StepTask<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StepTask")
+            .field("task_type", &self.task_type())
+            .finish_non_exhaustive()
+    }
+}
+
 impl StepTask<'_> {
     /// Informational category of this task.
     #[inline]
     #[must_use]
     pub fn task_type(&self) -> TaskType {
         TaskType::from_raw(self.raw.type_)
-    }
-
-    /// Returns `true` if Box2D marked this task as a deferred side task (e.g. BVH rebuild).
-    /// [`World::step_with`] drains all tasks in the current batch before moving to the next.
-    #[inline]
-    #[must_use]
-    pub const fn is_deferred(&self) -> bool {
-        self.raw.deferred
     }
 
     /// Execute this task exactly once.
@@ -504,13 +523,23 @@ pub struct World {
     token: WorldToken,
     user_data: UserDataStore,
     callbacks: Box<WorldCallbacks>,
-    _not_sync: PhantomData<Cell<()>>,
+    pub(crate) debug_draw_active: Cell<bool>,
+    pub(crate) joints_without_draw_extras: Vec<JointId>,
 }
 
 // SAFETY: Box2D `b2World` has no thread-local state or thread-ID affinity once idle between steps;
 // creation/destruction of the global `b2_worlds[]` array is serialized by `WORLD_SLOTS_LOCK`,
 // and `UserDataStore` + `WorldCallbacks` are `Send`.
 unsafe impl Send for World {}
+
+impl fmt::Debug for World {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("World")
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
 
 impl World {
     /// Create a new physics world with the given configuration.
@@ -524,20 +553,21 @@ impl World {
 
     /// Create a physics world, checking its configuration and capacity before calling Box2D.
     /// Returns an error if the definition is invalid, all native world slots are in use,
-    /// or the call occurs inside a Box2D callback.
+    /// or the call occurs inside a step, assertion, or log callback.
     pub fn try_new(def: WorldDef) -> Result<Self> {
         check_not_in_callback()?;
         ensure_runtime_initialized();
+        let tuning = ContactTuning {
+            hertz: def.contact_hertz,
+            damping_ratio: def.contact_damping_ratio,
+            push_speed: def.contact_speed,
+        };
         if !def.gravity.is_finite()
             || !is_non_negative(def.restitution_threshold)
             || !is_non_negative(def.hit_event_threshold)
-            || !valid_contact_tuning(
-                def.contact_hertz,
-                def.contact_damping_ratio,
-                def.contact_speed,
-            )
-            || !def.maximum_linear_speed.is_finite()
-            || def.maximum_linear_speed <= 0.0
+            || !tuning.is_valid()
+            || !def.max_linear_speed.is_finite()
+            || def.max_linear_speed <= 0.0
         {
             return Err(Error::invalid_argument(
                 "World::try_new",
@@ -548,9 +578,7 @@ impl World {
         let raw_def = def.to_raw();
         let token = WorldToken::next();
         let raw = {
-            let _guard = WORLD_SLOTS_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = WORLD_SLOTS_LOCK.lock();
             unsafe { ffi::b2CreateWorld(&raw_def) }
         };
         if raw.index1 == 0 {
@@ -561,7 +589,8 @@ impl World {
             token,
             user_data: UserDataStore::default(),
             callbacks: Box::new(WorldCallbacks::new(token)),
-            _not_sync: PhantomData,
+            debug_draw_active: Cell::new(false),
+            joints_without_draw_extras: Vec::new(),
         })
     }
 
@@ -575,12 +604,14 @@ impl World {
     /// Advance the simulation by `time_step` seconds using `sub_step_count` sub-steps (usually `4`).
     ///
     /// Uses Box2D's built-in thread pool when `worker_count > 1`. The sub-step count is clamped
-    /// to `1..=64`. Invalid durations and sub-step durations with non-finite reciprocals are ignored.
+    /// to `1..=64`. Durations that would overflow the native spring coefficients or the inverse
+    /// sub-step duration are ignored.
     pub fn step(&mut self, time_step: f32, sub_step_count: i32) {
         assert_not_in_callback("World::step");
         let Some(sub_steps) = step_sub_steps(time_step, sub_step_count) else {
             return;
         };
+        self.callbacks.register_for_step(self.raw);
         unsafe { ffi::b2World_Step(self.raw, time_step, sub_steps) };
         self.callbacks.resume_if_panicked();
     }
@@ -631,6 +662,7 @@ impl World {
             }
         }
 
+        self.callbacks.register_for_step(self.raw);
         let mut batch = unsafe { ffi::b2World_BeginStep(self.raw, time_step, sub_steps) };
         let mut guard = StepDrainGuard {
             world: self.raw,
@@ -800,20 +832,37 @@ impl World {
 
     #[inline]
     #[must_use]
-    pub fn contact_tuning(&self) -> (f32, f32, f32) {
+    pub fn contact_tuning(&self) -> ContactTuning {
         assert_not_in_callback("World::contact_tuning");
-        let (mut hertz, mut damping, mut push_speed) = (0.0f32, 0.0f32, 0.0f32);
+        let mut tuning = ContactTuning {
+            hertz: 0.0,
+            damping_ratio: 0.0,
+            push_speed: 0.0,
+        };
         unsafe {
-            ffi::b2World_GetContactTuning(self.raw, &mut hertz, &mut damping, &mut push_speed);
+            ffi::b2World_GetContactTuning(
+                self.raw,
+                &mut tuning.hertz,
+                &mut tuning.damping_ratio,
+                &mut tuning.push_speed,
+            );
         }
-        (hertz, damping, push_speed)
+        tuning
     }
 
+    /// Update contact tuning. Values outside the supported ranges are ignored.
     #[inline]
-    pub fn set_contact_tuning(&mut self, hertz: f32, damping_ratio: f32, push_speed: f32) {
+    pub fn set_contact_tuning(&mut self, tuning: ContactTuning) {
         assert_not_in_callback("World::set_contact_tuning");
-        if valid_contact_tuning(hertz, damping_ratio, push_speed) {
-            unsafe { ffi::b2World_SetContactTuning(self.raw, hertz, damping_ratio, push_speed) };
+        if tuning.is_valid() {
+            unsafe {
+                ffi::b2World_SetContactTuning(
+                    self.raw,
+                    tuning.hertz,
+                    tuning.damping_ratio,
+                    tuning.push_speed,
+                )
+            };
         }
     }
 
@@ -947,7 +996,7 @@ impl World {
     }
 
     // -----------------------------------------------------------------------
-    // Crate-internal FFI & ID validation helpers (shared contract for Wave 1B)
+    // Crate-internal FFI and ID validation helpers
     // -----------------------------------------------------------------------
 
     #[inline]
@@ -1110,9 +1159,7 @@ impl Default for World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _guard = WORLD_SLOTS_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = WORLD_SLOTS_LOCK.lock();
         unsafe { ffi::b2DestroyWorld(self.raw) };
     }
 }
@@ -1134,15 +1181,10 @@ mod tests {
         let mut world = World::new(WorldDef::default().gravity([0.0, -9.81]));
         assert_eq!(world.gravity(), Vec2::new(0.0, -9.81));
 
-        // Add one dynamic body so Box2D schedules real pull-model task batches.
-        unsafe {
-            let mut bdef = ffi::b2DefaultBodyDef();
-            bdef.type_ = ffi::b2BodyType_b2_dynamicBody;
-            let body = ffi::b2CreateBody(world.raw(), &bdef);
-            let sdef = ffi::b2DefaultShapeDef();
-            let poly = ffi::b2MakeBox(0.5, 0.5);
-            ffi::b2CreatePolygonShape(body, &sdef, &poly);
-        }
+        let body = world.create_body(BodyDef::dynamic());
+        world
+            .create_polygon_shape(body, ShapeDef::default(), Polygon::square(0.5))
+            .unwrap();
 
         world.step(1.0 / 60.0, 4);
 
@@ -1211,6 +1253,45 @@ mod tests {
     }
 
     #[test]
+    fn invalid_contact_tuning_is_rejected_without_changing_world_state() {
+        let mut world = World::default();
+        let initial = world.contact_tuning();
+        for tuning in [
+            ContactTuning {
+                hertz: -1.0,
+                ..initial
+            },
+            ContactTuning {
+                hertz: f32::MAX,
+                ..initial
+            },
+            ContactTuning {
+                damping_ratio: -1.0,
+                ..initial
+            },
+            ContactTuning {
+                damping_ratio: f32::MAX,
+                ..initial
+            },
+            ContactTuning {
+                push_speed: -1.0,
+                ..initial
+            },
+            ContactTuning {
+                push_speed: f32::NAN,
+                ..initial
+            },
+        ] {
+            assert!(matches!(
+                World::try_new(WorldDef::default().contact_tuning(tuning)),
+                Err(Error::InvalidArgument { .. })
+            ));
+            world.set_contact_tuning(tuning);
+            assert_eq!(world.contact_tuning(), initial);
+        }
+    }
+
+    #[test]
     fn both_step_apis_reject_durations_with_overflowing_reciprocals() {
         let mut world = World::default();
         let body = world.create_body(BodyDef::dynamic());
@@ -1223,8 +1304,13 @@ mod tests {
         world.step_with(time_step, 64, |_| panic!("invalid step should be skipped"));
         assert_eq!(world.state_hash(), state);
 
-        world.set_contact_tuning(0.0, 1.0, 2.0);
-        assert_eq!(world.contact_tuning(), (0.0, 1.0, 2.0));
+        let tuning = ContactTuning {
+            hertz: 0.0,
+            damping_ratio: 1.0,
+            push_speed: 2.0,
+        };
+        world.set_contact_tuning(tuning);
+        assert_eq!(world.contact_tuning(), tuning);
         world.set_restitution_iterations(i32::MAX);
         world.step(1.0 / 60.0, i32::MAX);
         assert!(world.body(body).unwrap().position().y < 0.0);

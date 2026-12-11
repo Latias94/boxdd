@@ -1,8 +1,10 @@
 //! Process-global Box2D hooks, length-unit setup, and world-slot lock.
 
 use core::ffi::{CStr, c_char, c_int};
+use core::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, Once, RwLock};
+use std::sync::{Arc, Condvar, Mutex, Once, PoisonError, RwLock};
+use std::thread::{self, ThreadId};
 
 use boxdd_sys::ffi;
 
@@ -11,7 +13,54 @@ use crate::error::{Error, Result};
 
 /// Serializes `b2CreateWorld` and `b2DestroyWorld` because upstream Box2D stores worlds in an
 /// unlocked process-global `b2_worlds[]` array.
-pub(crate) static WORLD_SLOTS_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static WORLD_SLOTS_LOCK: WorldSlotsLock = WorldSlotsLock {
+    owner: Mutex::new((None, 0)),
+    available: Condvar::new(),
+};
+
+pub(crate) struct WorldSlotsLock {
+    owner: Mutex<(Option<ThreadId>, usize)>,
+    available: Condvar,
+}
+
+impl WorldSlotsLock {
+    pub(crate) fn lock(&self) -> WorldSlotsGuard<'_> {
+        let thread = thread::current().id();
+        let mut owner = self
+            .available
+            .wait_while(
+                self.owner.lock().unwrap_or_else(PoisonError::into_inner),
+                |(owner, _)| owner.is_some_and(|owner| owner != thread),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        owner.0 = Some(thread);
+        owner.1 += 1;
+        WorldSlotsGuard {
+            lock: self,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
+pub(crate) struct WorldSlotsGuard<'a> {
+    lock: &'a WorldSlotsLock,
+    _thread_bound: PhantomData<*mut ()>,
+}
+
+impl Drop for WorldSlotsGuard<'_> {
+    fn drop(&mut self) {
+        let mut owner = self
+            .lock
+            .owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        owner.1 -= 1;
+        if owner.1 == 0 {
+            owner.0 = None;
+            self.lock.available.notify_one();
+        }
+    }
+}
 
 static RUNTIME_INIT: Once = Once::new();
 static LENGTH_UNITS_FROZEN: Mutex<bool> = Mutex::new(false);
@@ -174,6 +223,7 @@ unsafe extern "C" fn log_trampoline(message: *const c_char) {
 ///
 /// Returning `true` requests a debugger breakpoint; returning `false` continues execution.
 pub fn set_assert_callback(cb: impl Fn(&str, &str, i32) -> bool + Send + Sync + 'static) {
+    ensure_native_hooks_initialized();
     let cb: Arc<AssertHook> = Arc::new(cb);
     let old = ASSERT_HOOK
         .write()
@@ -182,8 +232,18 @@ pub fn set_assert_callback(cb: impl Fn(&str, &str, i32) -> bool + Send + Sync + 
     drop(old);
 }
 
+/// Restore Box2D's default assertion reporting and breakpoint behavior.
+pub fn clear_assert_callback() {
+    let old = ASSERT_HOOK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    drop(old);
+}
+
 /// Install a panic-contained process-global Box2D log callback.
 pub fn set_log_callback(cb: impl Fn(&str) + Send + Sync + 'static) {
+    ensure_native_hooks_initialized();
     let cb: Arc<LogHook> = Arc::new(cb);
     let old = LOG_HOOK
         .write()
@@ -192,11 +252,22 @@ pub fn set_log_callback(cb: impl Fn(&str) + Send + Sync + 'static) {
     drop(old);
 }
 
+/// Restore Box2D's default log reporting.
+pub fn clear_log_callback() {
+    let old = LOG_HOOK
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    drop(old);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BodyDef;
+    use crate::{BodyDef, World};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn body_defaults_freeze_length_units() {
@@ -210,6 +281,7 @@ mod tests {
 
     #[test]
     fn replacing_a_log_hook_allows_its_captures_to_reenter() {
+        let _test = LOG_TEST_LOCK.lock().unwrap();
         struct ReplaceOnDrop(Arc<AtomicBool>);
 
         impl Drop for ReplaceOnDrop {
@@ -231,12 +303,33 @@ mod tests {
         ensure_runtime_initialized();
         {
             // Match log dispatch from inside b2CreateWorld while the slot lock is held.
-            let _slots = WORLD_SLOTS_LOCK.lock().unwrap();
+            let _slots = WORLD_SLOTS_LOCK.lock();
             unsafe { log_trampoline(c"test log".as_ptr()) };
         }
         assert!(invoked.load(Ordering::Relaxed));
 
-        let old = LOG_HOOK.write().unwrap().take();
-        drop(old);
+        clear_log_callback();
+    }
+
+    #[test]
+    fn log_hook_can_drop_another_world_while_world_slots_are_locked() {
+        let _test = LOG_TEST_LOCK.lock().unwrap();
+        let previous = Arc::new(Mutex::new(Some(World::default())));
+        let captured = Arc::clone(&previous);
+        set_log_callback(move |message| {
+            if message == "reentrant world drop" {
+                drop(captured.lock().unwrap().take());
+                assert!(matches!(
+                    World::try_new(crate::WorldDef::default()),
+                    Err(Error::InCallback)
+                ));
+            }
+        });
+        {
+            let _slots = WORLD_SLOTS_LOCK.lock();
+            unsafe { log_trampoline(c"reentrant world drop".as_ptr()) };
+        }
+        clear_log_callback();
+        assert!(previous.lock().unwrap().is_none());
     }
 }

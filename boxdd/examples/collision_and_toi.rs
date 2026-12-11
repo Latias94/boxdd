@@ -17,7 +17,7 @@ fn main() {
     let block_proxy = ShapeProxy::from_polygon(&block);
     let disk_proxy = ShapeProxy::from_circle(&disk);
     let start = Transform::new([-3.0, 0.0], Rot::IDENTITY);
-    let input = DistanceInput::new(block_proxy, disk_proxy, start).with_radii(true);
+    let input = DistanceInput::new(block_proxy, disk_proxy, start).use_radii(true);
     let mut cache = SimplexCache::new();
     let far = shape_distance(input, &mut cache);
     // Keep one cache per shape pair as the poses change.

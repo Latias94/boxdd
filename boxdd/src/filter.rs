@@ -52,6 +52,16 @@ impl Filter {
         self.group_index = group;
         self
     }
+
+    /// Test Box2D's group and mask rules for a pair of shape filters.
+    #[must_use]
+    pub const fn should_collide(self, other: Self) -> bool {
+        if self.group_index != 0 && self.group_index == other.group_index {
+            self.group_index > 0
+        } else {
+            self.mask_bits & other.category_bits != 0 && other.mask_bits & self.category_bits != 0
+        }
+    }
 }
 
 impl From<ffi::b2Filter> for Filter {
@@ -110,6 +120,12 @@ impl QueryFilter {
             category_bits: u64::MAX,
             mask_bits: u64::MAX,
         }
+    }
+
+    /// Test both category masks. Spatial queries do not use collision groups.
+    #[must_use]
+    pub const fn matches(self, filter: Filter) -> bool {
+        self.mask_bits & filter.category_bits != 0 && filter.mask_bits & self.category_bits != 0
     }
 
     #[inline]

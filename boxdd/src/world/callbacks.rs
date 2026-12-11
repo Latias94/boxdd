@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use boxdd_sys::ffi;
 
 use super::World;
-use crate::contact::Manifold;
+use crate::contact::{MAX_MANIFOLD_POINTS, Manifold};
 use crate::core::callback_guard::{WorkerPanicSlot, assert_not_in_callback};
 use crate::id::{ShapeId, WorldToken};
 use crate::math::{Position, Vec2};
@@ -17,7 +17,7 @@ use crate::math::{Position, Vec2};
 type CustomFilter = dyn Fn(ShapeId, ShapeId) -> bool + Send + Sync + 'static;
 type PreSolve = dyn Fn(ShapeId, ShapeId, &mut Manifold) + Send + Sync + 'static;
 type PreContinuous = dyn Fn(ShapeId, ShapeId, Position, Vec2) -> bool + Send + Sync + 'static;
-type MixCallback = fn(f32, u64, f32, u64) -> f32;
+type MixCallback = dyn Fn(f32, u64, f32, u64) -> f32 + Send + Sync + 'static;
 
 type FilterContext = CallbackContext<Box<CustomFilter>>;
 
@@ -47,8 +47,8 @@ struct PreSolveCallbacks {
 pub(crate) struct WorldCallbacks {
     token: WorldToken,
     panic_slot: Arc<WorkerPanicSlot>,
-    custom_filter: Option<Arc<FilterContext>>,
-    solve: Arc<SolveContext>,
+    custom_filter: Option<Box<FilterContext>>,
+    solve: Box<SolveContext>,
     mixers: Option<MaterialRegistration>,
 }
 
@@ -59,7 +59,7 @@ impl WorldCallbacks {
             token,
             panic_slot: Arc::clone(&panic_slot),
             custom_filter: None,
-            solve: Arc::new(SolveContext {
+            solve: Box::new(SolveContext {
                 token,
                 panic_slot,
                 callbacks: PreSolveCallbacks {
@@ -85,19 +85,34 @@ impl WorldCallbacks {
         }
     }
 
-    fn solve_callbacks_mut(&mut self) -> &mut PreSolveCallbacks {
-        // Only the world owns the context. Its native pointer is refreshed after each edit.
-        &mut Arc::get_mut(&mut self.solve)
-            .expect("world owns its solve context")
+    /// Refresh the native borrows of the boxed contexts before running any worker tasks.
+    pub(crate) fn register_for_step(&self, world: ffi::b2WorldId) {
+        if let Some(context) = self.custom_filter.as_deref() {
+            unsafe {
+                ffi::b2World_SetCustomFilterCallback(
+                    world,
+                    Some(custom_filter),
+                    ptr::from_ref(context).cast_mut().cast(),
+                )
+            };
+        }
+        let context = self.solve.as_ref();
+        let pre_solve = context.callbacks.pre_solve.as_ref().map(|_| solve as _);
+        let pre_continuous = context
             .callbacks
-    }
-
-    fn context<F>(&self, callbacks: F) -> Arc<CallbackContext<F>> {
-        Arc::new(CallbackContext {
-            token: self.token,
-            panic_slot: Arc::clone(&self.panic_slot),
-            callbacks,
-        })
+            .pre_continuous
+            .as_ref()
+            .map(|_| continuous as _);
+        if pre_solve.is_some() || pre_continuous.is_some() {
+            unsafe {
+                ffi::b2World_SetPreSolveCallback(
+                    world,
+                    pre_solve,
+                    pre_continuous,
+                    ptr::from_ref(context).cast_mut().cast(),
+                )
+            };
+        }
     }
 }
 
@@ -109,16 +124,11 @@ impl World {
         callback: impl Fn(ShapeId, ShapeId) -> bool + Send + Sync + 'static,
     ) {
         assert_not_in_callback("World::set_custom_filter_callback");
-        let context = self
-            .callbacks
-            .context(Box::new(callback) as Box<CustomFilter>);
-        unsafe {
-            ffi::b2World_SetCustomFilterCallback(
-                self.raw(),
-                Some(custom_filter),
-                Arc::as_ptr(&context).cast_mut().cast(),
-            )
-        };
+        let context = Box::new(CallbackContext {
+            token: self.callbacks.token,
+            panic_slot: Arc::clone(&self.callbacks.panic_slot),
+            callbacks: Box::new(callback) as Box<CustomFilter>,
+        });
         drop(self.callbacks.custom_filter.replace(context));
     }
 
@@ -129,7 +139,8 @@ impl World {
     }
 
     /// Inspect or edit a manifold before the solver uses it. Set `point_count` to zero to skip
-    /// the contact. Runs on qualifying shapes with pre-solve events enabled.
+    /// the contact. Runs on qualifying shapes with pre-solve events enabled. Invalid edits
+    /// leave the original manifold in place, and a valid normal is normalized before use.
     pub fn set_pre_solve_callback(
         &mut self,
         pre_solve: impl Fn(ShapeId, ShapeId, &mut Manifold) + Send + Sync + 'static,
@@ -137,18 +148,18 @@ impl World {
         assert_not_in_callback("World::set_pre_solve_callback");
         let old = self
             .callbacks
-            .solve_callbacks_mut()
+            .solve
+            .callbacks
             .pre_solve
             .replace(Box::new(pre_solve));
-        self.update_pre_solve_callbacks();
         drop(old);
     }
 
     /// Clear the pre-solve manifold callback.
     pub fn clear_pre_solve_callback(&mut self) {
         assert_not_in_callback("World::clear_pre_solve_callback");
-        let old = self.callbacks.solve_callbacks_mut().pre_solve.take();
-        self.update_pre_solve_callbacks();
+        let old = self.callbacks.solve.callbacks.pre_solve.take();
+        self.clear_native_solve_if_unused();
         drop(old);
     }
 
@@ -161,45 +172,37 @@ impl World {
         assert_not_in_callback("World::set_pre_continuous_callback");
         let old = self
             .callbacks
-            .solve_callbacks_mut()
+            .solve
+            .callbacks
             .pre_continuous
             .replace(Box::new(pre_continuous));
-        self.update_pre_solve_callbacks();
         drop(old);
     }
 
     /// Clear the continuous collision callback.
     pub fn clear_pre_continuous_callback(&mut self) {
         assert_not_in_callback("World::clear_pre_continuous_callback");
-        let old = self.callbacks.solve_callbacks_mut().pre_continuous.take();
-        self.update_pre_solve_callbacks();
+        let old = self.callbacks.solve.callbacks.pre_continuous.take();
+        self.clear_native_solve_if_unused();
         drop(old);
     }
 
-    fn update_pre_solve_callbacks(&mut self) {
-        let context = &self.callbacks.solve;
-        let pre_solve = context.callbacks.pre_solve.as_ref().map(|_| solve as _);
-        let pre_continuous = context
-            .callbacks
-            .pre_continuous
-            .as_ref()
-            .map(|_| continuous as _);
-        let pointer = if pre_solve.is_some() || pre_continuous.is_some() {
-            Arc::as_ptr(context).cast_mut().cast()
-        } else {
-            ptr::null_mut()
-        };
-        // SAFETY: The world owns the context and edits it only
-        // while the world is exclusively borrowed outside a step.
-        unsafe { ffi::b2World_SetPreSolveCallback(self.raw(), pre_solve, pre_continuous, pointer) };
+    fn clear_native_solve_if_unused(&mut self) {
+        let callbacks = &self.callbacks.solve.callbacks;
+        if callbacks.pre_solve.is_none() && callbacks.pre_continuous.is_none() {
+            unsafe { ffi::b2World_SetPreSolveCallback(self.raw(), None, None, ptr::null_mut()) };
+        }
     }
 
     /// Set the friction mixer. It receives each coefficient followed by its user material ID.
     /// A panic or an invalid coefficient falls back to Box2D's default mix for this contact.
     /// Box2D mixes coefficients on contact creation and manifold refresh. Recycled contacts
     /// retain the previous mix until refreshed.
-    pub fn set_friction_callback(&mut self, callback: MixCallback) {
-        self.configure_material_mixers(Some(callback), self.restitution_mixer());
+    pub fn set_friction_callback(
+        &mut self,
+        callback: impl Fn(f32, u64, f32, u64) -> f32 + Send + Sync + 'static,
+    ) {
+        self.configure_material_mixers(Some(Arc::new(callback)), self.restitution_mixer());
     }
 
     /// Restore the default geometric mean for friction.
@@ -212,8 +215,11 @@ impl World {
     /// A panic or an invalid coefficient falls back to Box2D's default mix for this contact.
     /// Box2D mixes coefficients on contact creation and manifold refresh. Recycled contacts
     /// retain the previous mix until refreshed.
-    pub fn set_restitution_callback(&mut self, callback: MixCallback) {
-        self.configure_material_mixers(self.friction_mixer(), Some(callback));
+    pub fn set_restitution_callback(
+        &mut self,
+        callback: impl Fn(f32, u64, f32, u64) -> f32 + Send + Sync + 'static,
+    ) {
+        self.configure_material_mixers(self.friction_mixer(), Some(Arc::new(callback)));
     }
 
     /// Restore the default maximum of the two restitution coefficients.
@@ -222,24 +228,24 @@ impl World {
         self.configure_material_mixers(self.friction_mixer(), None);
     }
 
-    fn friction_mixer(&self) -> Option<MixCallback> {
+    fn friction_mixer(&self) -> Option<Arc<MixCallback>> {
         self.callbacks
             .mixers
             .as_ref()
-            .and_then(|reg| reg.context.friction)
+            .and_then(|reg| reg.context.friction.clone())
     }
 
-    fn restitution_mixer(&self) -> Option<MixCallback> {
+    fn restitution_mixer(&self) -> Option<Arc<MixCallback>> {
         self.callbacks
             .mixers
             .as_ref()
-            .and_then(|reg| reg.context.restitution)
+            .and_then(|reg| reg.context.restitution.clone())
     }
 
     fn configure_material_mixers(
         &mut self,
-        friction: Option<MixCallback>,
-        restitution: Option<MixCallback>,
+        friction: Option<Arc<MixCallback>>,
+        restitution: Option<Arc<MixCallback>>,
     ) {
         assert_not_in_callback("World material mix callbacks");
         let world = self.raw();
@@ -260,8 +266,11 @@ impl World {
         MATERIAL_SLOTS[index].store(Arc::as_ptr(&context).cast_mut(), Ordering::Release);
         let (friction_fcn, restitution_fcn) = MIXER_TRAMPOLINES[index];
         unsafe {
-            ffi::b2World_SetFrictionCallback(world, friction.and(friction_fcn));
-            ffi::b2World_SetRestitutionCallback(world, restitution.and(restitution_fcn));
+            ffi::b2World_SetFrictionCallback(world, context.friction.as_ref().and(friction_fcn));
+            ffi::b2World_SetRestitutionCallback(
+                world,
+                context.restitution.as_ref().and(restitution_fcn),
+            );
         }
         drop(
             self.callbacks
@@ -296,9 +305,34 @@ unsafe extern "C" fn solve(
         let mut edited = Manifold::from(unsafe { *manifold });
         if let Some(callback) = &state.callbacks.pre_solve {
             callback(shape_a, shape_b, &mut edited);
-            unsafe { manifold.write(edited.into()) };
+            if edited.point_count == 0 {
+                unsafe { (*manifold).pointCount = 0 };
+            } else if validate_manifold_edit(&mut edited) {
+                unsafe { manifold.write(edited.into()) };
+            }
         }
     });
+}
+
+fn validate_manifold_edit(edited: &mut Manifold) -> bool {
+    edited.normal = edited.normal.normalize_or_zero();
+    edited.point_count <= MAX_MANIFOLD_POINTS
+        && edited.normal != Vec2::ZERO
+        && edited.rolling_impulse.is_finite()
+        && edited.points().iter().all(|point| {
+            point.anchor_a.is_finite()
+                && point.anchor_b.is_finite()
+                && [
+                    point.separation,
+                    point.normal_impulse,
+                    point.tangent_impulse,
+                    point.total_normal_impulse,
+                    point.normal_velocity,
+                    point.base_separation,
+                ]
+                .into_iter()
+                .all(f32::is_finite)
+        })
 }
 
 unsafe extern "C" fn continuous(
@@ -331,8 +365,8 @@ fn catch_callback<R: Copy>(slot: &WorkerPanicSlot, fallback: R, callback: impl F
 }
 
 struct MaterialMixers {
-    friction: Option<MixCallback>,
-    restitution: Option<MixCallback>,
+    friction: Option<Arc<MixCallback>>,
+    restitution: Option<Arc<MixCallback>>,
     panic_slot: Arc<WorkerPanicSlot>,
 }
 
@@ -380,9 +414,9 @@ unsafe fn mix_materials(
 ) -> f32 {
     let context = unsafe { &*MATERIAL_SLOTS[index].load(Ordering::Acquire) };
     let callback = if friction {
-        context.friction
+        context.friction.as_deref()
     } else {
-        context.restitution
+        context.restitution.as_deref()
     };
     let mixed = catch_callback(&context.panic_slot, None, || {
         let value = callback?(coefficient_a, id_a, coefficient_b, id_b);

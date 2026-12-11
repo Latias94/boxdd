@@ -14,8 +14,66 @@ use crate::{
     Transform, Vec2,
 };
 
+fn valid_fraction(fraction: f32) -> bool {
+    fraction.is_finite() && fraction >= 0.0
+}
+
+fn checked_transform(transform: Transform) -> ffi::b2Transform {
+    assert!(transform.is_valid(), "invalid collision transform");
+    transform.into()
+}
+
+fn checked_circle(circle: &Circle) -> ffi::b2Circle {
+    assert!(circle.is_valid(), "invalid circle");
+    (*circle).into()
+}
+
+fn checked_capsule(capsule: &Capsule) -> ffi::b2Capsule {
+    assert!(capsule.is_valid(), "invalid capsule");
+    (*capsule).into()
+}
+
+fn assert_non_degenerate(points: [Vec2; 2], operation: &str) {
+    let length_squared = (points[1] - points[0]).length_squared();
+    assert!(
+        length_squared.is_finite() && length_squared > f32::EPSILON,
+        "degenerate {operation}"
+    );
+}
+
+fn checked_segment(segment: &Segment) -> ffi::b2Segment {
+    assert!(segment.is_valid(), "invalid segment");
+    (*segment).into()
+}
+
+fn checked_chain_segment(segment: &ChainSegment) -> ffi::b2ChainSegment {
+    assert!(
+        segment.ghost1.is_finite() && segment.ghost2.is_finite(),
+        "invalid chain segment ghost points"
+    );
+    assert_non_degenerate(
+        [segment.segment.point1, segment.segment.point2],
+        "chain segment",
+    );
+    (*segment).into()
+}
+
+fn checked_cast_input(input: ShapeCastInput) -> ffi::b2ShapeCastInput {
+    assert!(
+        input.translation.is_finite() && valid_fraction(input.max_fraction),
+        "invalid shape cast input"
+    );
+    ffi::b2ShapeCastInput {
+        proxy: *raw_proxy(&input.proxy),
+        translation: input.translation.into(),
+        maxFraction: input.max_fraction,
+        canEncroach: input.can_encroach,
+    }
+}
+
 /// Ray cast in the target shape's coordinate frame.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RayCastInput {
     pub origin: Vec2,
     pub translation: Vec2,
@@ -33,7 +91,7 @@ impl RayCastInput {
     }
 
     #[must_use]
-    pub const fn with_max_fraction(mut self, max_fraction: f32) -> Self {
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
         self
     }
@@ -45,7 +103,13 @@ impl RayCastInput {
             translation: self.translation.into(),
             maxFraction: self.max_fraction,
         };
-        assert!(unsafe { ffi::b2IsValidRay(&raw) }, "invalid ray cast input");
+        assert!(
+            self.origin.is_finite()
+                && self.translation.is_finite()
+                && valid_fraction(self.max_fraction)
+                && unsafe { ffi::b2IsValidRay(&raw) },
+            "invalid ray cast input"
+        );
         raw
     }
 }
@@ -71,25 +135,20 @@ impl ShapeCastInput {
     }
 
     #[must_use]
-    pub const fn with_max_fraction(mut self, max_fraction: f32) -> Self {
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
         self
     }
 
     /// Allow shapes with a radius to move slightly closer when already touching.
     #[must_use]
-    pub const fn with_can_encroach(mut self, can_encroach: bool) -> Self {
+    pub const fn can_encroach(mut self, can_encroach: bool) -> Self {
         self.can_encroach = can_encroach;
         self
     }
 
     fn into_raw(self) -> ffi::b2ShapeCastInput {
-        ffi::b2ShapeCastInput {
-            proxy: *raw_proxy(&self.proxy),
-            translation: self.translation.into(),
-            maxFraction: self.max_fraction,
-            canEncroach: self.can_encroach,
-        }
+        checked_cast_input(self)
     }
 }
 
@@ -123,14 +182,14 @@ impl ShapeCastPairInput {
     }
 
     #[must_use]
-    pub const fn with_max_fraction(mut self, max_fraction: f32) -> Self {
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
         self
     }
 
     /// Allow shapes with a radius to move slightly closer when already touching.
     #[must_use]
-    pub const fn with_can_encroach(mut self, can_encroach: bool) -> Self {
+    pub const fn can_encroach(mut self, can_encroach: bool) -> Self {
         self.can_encroach = can_encroach;
         self
     }
@@ -166,7 +225,10 @@ pub(crate) fn raw_proxy(proxy: &ShapeProxy) -> &ffi::b2ShapeProxy {
     assert!(
         (1..=MAX_POLYGON_VERTICES as i32).contains(&raw.count)
             && raw.radius.is_finite()
-            && raw.radius >= 0.0,
+            && raw.radius >= 0.0
+            && raw.points[..raw.count as usize]
+                .iter()
+                .all(|point| Vec2::from(*point).is_finite()),
         "invalid shape proxy"
     );
     raw
@@ -185,19 +247,19 @@ fn raw_polygon(polygon: &Polygon) -> &ffi::b2Polygon {
 /// Cast a ray against a circle in local space.
 #[must_use]
 pub fn cast_ray_circle(circle: &Circle, input: RayCastInput) -> CastOutput {
-    unsafe { ffi::b2CastRayCircle(&(*circle).into(), &input.into_raw()) }.into()
+    unsafe { ffi::b2CastRayCircle(&checked_circle(circle), &input.into_raw()) }.into()
 }
 
 /// Cast a ray against a capsule in local space.
 #[must_use]
 pub fn cast_ray_capsule(capsule: &Capsule, input: RayCastInput) -> CastOutput {
-    unsafe { ffi::b2CastRayCapsule(&(*capsule).into(), &input.into_raw()) }.into()
+    unsafe { ffi::b2CastRayCapsule(&checked_capsule(capsule), &input.into_raw()) }.into()
 }
 
 /// Cast a ray against a segment. With `one_sided`, rays from the left side miss.
 #[must_use]
 pub fn cast_ray_segment(segment: &Segment, input: RayCastInput, one_sided: bool) -> CastOutput {
-    unsafe { ffi::b2CastRaySegment(&(*segment).into(), &input.into_raw(), one_sided) }.into()
+    unsafe { ffi::b2CastRaySegment(&checked_segment(segment), &input.into_raw(), one_sided) }.into()
 }
 
 /// Cast a ray against a convex polygon in local space.
@@ -210,21 +272,21 @@ pub fn cast_ray_polygon(polygon: &Polygon, input: RayCastInput) -> CastOutput {
 #[must_use]
 pub fn cast_shape_circle(circle: &Circle, input: ShapeCastInput) -> CastOutput {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CastShapeCircle(&(*circle).into(), &input.into_raw()) }.into()
+    unsafe { ffi::b2CastShapeCircle(&checked_circle(circle), &input.into_raw()) }.into()
 }
 
 /// Sweep a proxy against a capsule in local space.
 #[must_use]
 pub fn cast_shape_capsule(capsule: &Capsule, input: ShapeCastInput) -> CastOutput {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CastShapeCapsule(&(*capsule).into(), &input.into_raw()) }.into()
+    unsafe { ffi::b2CastShapeCapsule(&checked_capsule(capsule), &input.into_raw()) }.into()
 }
 
 /// Sweep a proxy against a segment in local space.
 #[must_use]
 pub fn cast_shape_segment(segment: &Segment, input: ShapeCastInput) -> CastOutput {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CastShapeSegment(&(*segment).into(), &input.into_raw()) }.into()
+    unsafe { ffi::b2CastShapeSegment(&checked_segment(segment), &input.into_raw()) }.into()
 }
 
 /// Sweep a proxy against a polygon in local space.
@@ -237,10 +299,14 @@ pub fn cast_shape_polygon(polygon: &Polygon, input: ShapeCastInput) -> CastOutpu
 #[must_use]
 pub fn cast_shape(input: ShapeCastPairInput) -> CastOutput {
     ensure_runtime_initialized();
+    assert!(
+        input.translation_b_in_a.is_finite() && valid_fraction(input.max_fraction),
+        "invalid shape cast pair input"
+    );
     let raw = ffi::b2ShapeCastPairInput {
         proxyA: *raw_proxy(&input.proxy_a),
         proxyB: *raw_proxy(&input.proxy_b),
-        transform: input.transform_b_in_a.into(),
+        transform: checked_transform(input.transform_b_in_a),
         translationB: input.translation_b_in_a.into(),
         maxFraction: input.max_fraction,
         canEncroach: input.can_encroach,
@@ -309,7 +375,14 @@ impl SimplexCache {
 #[must_use]
 pub fn collide_circles(a: &Circle, b: &Circle, transform_b_in_a: Transform) -> LocalManifold {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CollideCircles(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }.into()
+    unsafe {
+        ffi::b2CollideCircles(
+            &checked_circle(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a capsule-circle contact manifold in A's frame.
@@ -320,8 +393,14 @@ pub fn collide_capsule_and_circle(
     transform_b_in_a: Transform,
 ) -> LocalManifold {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CollideCapsuleAndCircle(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }
-        .into()
+    unsafe {
+        ffi::b2CollideCapsuleAndCircle(
+            &checked_capsule(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a segment-circle contact manifold in A's frame.
@@ -332,8 +411,14 @@ pub fn collide_segment_and_circle(
     transform_b_in_a: Transform,
 ) -> LocalManifold {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CollideSegmentAndCircle(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }
-        .into()
+    unsafe {
+        ffi::b2CollideSegmentAndCircle(
+            &checked_segment(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a polygon-circle contact manifold in A's frame.
@@ -343,15 +428,30 @@ pub fn collide_polygon_and_circle(
     b: &Circle,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
-    unsafe { ffi::b2CollidePolygonAndCircle(raw_polygon(a), &(*b).into(), transform_b_in_a.into()) }
-        .into()
+    unsafe {
+        ffi::b2CollidePolygonAndCircle(
+            raw_polygon(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a capsule-capsule contact manifold in A's frame.
 #[must_use]
 pub fn collide_capsules(a: &Capsule, b: &Capsule, transform_b_in_a: Transform) -> LocalManifold {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CollideCapsules(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }.into()
+    assert_non_degenerate([a.center1, a.center2], "capsule");
+    assert_non_degenerate([b.center1, b.center2], "capsule");
+    unsafe {
+        ffi::b2CollideCapsules(
+            &checked_capsule(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a segment-capsule contact manifold in A's frame.
@@ -362,8 +462,16 @@ pub fn collide_segment_and_capsule(
     transform_b_in_a: Transform,
 ) -> LocalManifold {
     ensure_runtime_initialized();
-    unsafe { ffi::b2CollideSegmentAndCapsule(&(*a).into(), &(*b).into(), transform_b_in_a.into()) }
-        .into()
+    assert_non_degenerate([b.center1, b.center2], "capsule");
+    assert_non_degenerate([a.point1, a.point2], "segment");
+    unsafe {
+        ffi::b2CollideSegmentAndCapsule(
+            &checked_segment(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a polygon-capsule contact manifold in A's frame.
@@ -373,8 +481,13 @@ pub fn collide_polygon_and_capsule(
     b: &Capsule,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
+    assert_non_degenerate([b.center1, b.center2], "capsule");
     unsafe {
-        ffi::b2CollidePolygonAndCapsule(raw_polygon(a), &(*b).into(), transform_b_in_a.into())
+        ffi::b2CollidePolygonAndCapsule(
+            raw_polygon(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
+        )
     }
     .into()
 }
@@ -382,8 +495,14 @@ pub fn collide_polygon_and_capsule(
 /// Compute a polygon-polygon contact manifold in A's frame.
 #[must_use]
 pub fn collide_polygons(a: &Polygon, b: &Polygon, transform_b_in_a: Transform) -> LocalManifold {
-    unsafe { ffi::b2CollidePolygons(raw_polygon(a), raw_polygon(b), transform_b_in_a.into()) }
-        .into()
+    unsafe {
+        ffi::b2CollidePolygons(
+            raw_polygon(a),
+            raw_polygon(b),
+            checked_transform(transform_b_in_a),
+        )
+    }
+    .into()
 }
 
 /// Compute a segment-polygon contact manifold in A's frame.
@@ -393,8 +512,13 @@ pub fn collide_segment_and_polygon(
     b: &Polygon,
     transform_b_in_a: Transform,
 ) -> LocalManifold {
+    assert_non_degenerate([a.point1, a.point2], "segment");
     unsafe {
-        ffi::b2CollideSegmentAndPolygon(&(*a).into(), raw_polygon(b), transform_b_in_a.into())
+        ffi::b2CollideSegmentAndPolygon(
+            &checked_segment(a),
+            raw_polygon(b),
+            checked_transform(transform_b_in_a),
+        )
     }
     .into()
 }
@@ -408,7 +532,11 @@ pub fn collide_chain_segment_and_circle(
 ) -> LocalManifold {
     ensure_runtime_initialized();
     unsafe {
-        ffi::b2CollideChainSegmentAndCircle(&(*a).into(), &(*b).into(), transform_b_in_a.into())
+        ffi::b2CollideChainSegmentAndCircle(
+            &checked_chain_segment(a),
+            &checked_circle(b),
+            checked_transform(transform_b_in_a),
+        )
     }
     .into()
 }
@@ -421,12 +549,13 @@ pub fn collide_chain_segment_and_capsule(
     transform_b_in_a: Transform,
     cache: &mut SimplexCache,
 ) -> LocalManifold {
+    assert_non_degenerate([b.center1, b.center2], "capsule");
     ensure_runtime_initialized();
     unsafe {
         ffi::b2CollideChainSegmentAndCapsule(
-            &(*a).into(),
-            &(*b).into(),
-            transform_b_in_a.into(),
+            &checked_chain_segment(a),
+            &checked_capsule(b),
+            checked_transform(transform_b_in_a),
             cache.for_pair(2, 2),
         )
     }
@@ -444,9 +573,9 @@ pub fn collide_chain_segment_and_polygon(
     let b = raw_polygon(b);
     unsafe {
         ffi::b2CollideChainSegmentAndPolygon(
-            &(*a).into(),
+            &checked_chain_segment(a),
             b,
-            transform_b_in_a.into(),
+            checked_transform(transform_b_in_a),
             cache.for_pair(2, b.count),
         )
     }
@@ -455,6 +584,7 @@ pub fn collide_chain_segment_and_polygon(
 
 /// Closest points and their fractions along each of two line segments.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SegmentDistanceResult {
     pub closest1: Vec2,
     pub closest2: Vec2,
@@ -513,7 +643,7 @@ impl DistanceInput {
     }
 
     #[must_use]
-    pub const fn with_radii(mut self, use_radii: bool) -> Self {
+    pub const fn use_radii(mut self, use_radii: bool) -> Self {
         self.use_radii = use_radii;
         self
     }
@@ -521,6 +651,7 @@ impl DistanceInput {
 
 /// Witness points and normal in A's frame. The distance is zero for overlapping shapes.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DistanceOutput {
     pub point_a: Vec2,
     pub point_b: Vec2,
@@ -538,7 +669,7 @@ pub fn shape_distance(input: DistanceInput, cache: &mut SimplexCache) -> Distanc
     let raw = ffi::b2DistanceInput {
         proxyA: *raw_proxy(&input.proxy_a),
         proxyB: *raw_proxy(&input.proxy_b),
-        transform: input.transform_b_in_a.into(),
+        transform: checked_transform(input.transform_b_in_a),
         useRadii: input.use_radii,
     };
     let cache = cache.for_pair(raw.proxyA.count, raw.proxyB.count);
@@ -555,6 +686,7 @@ pub fn shape_distance(input: DistanceInput, cache: &mut SimplexCache) -> Distanc
 
 /// Motion for a time-of-impact query. Start and end centers share the query's local frame.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sweep {
     pub local_center: Vec2,
     pub start_center: Vec2,
@@ -584,7 +716,19 @@ impl Sweep {
     /// Evaluate the shape transform at a fraction of the sweep.
     #[must_use]
     pub fn transform_at(self, fraction: f32) -> Transform {
+        assert!(
+            fraction.is_finite() && self.is_valid(),
+            "invalid sweep or fraction"
+        );
         unsafe { ffi::b2GetSweepTransform(&self.into_raw(), fraction) }.into()
+    }
+
+    fn is_valid(self) -> bool {
+        self.local_center.is_finite()
+            && self.start_center.is_finite()
+            && self.end_center.is_finite()
+            && self.start_rotation.is_valid()
+            && self.end_rotation.is_valid()
     }
 
     fn into_raw(self) -> ffi::b2Sweep {
@@ -626,7 +770,7 @@ impl ToiInput {
     }
 
     #[must_use]
-    pub const fn with_max_fraction(mut self, max_fraction: f32) -> Self {
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
         self
     }
@@ -634,6 +778,7 @@ impl ToiInput {
 
 /// Outcome of the time-of-impact solver.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ToiState {
     #[default]
     Unknown,
@@ -645,6 +790,7 @@ pub enum ToiState {
 
 /// Time of impact, with hit geometry in the common frame of the sweeps.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ToiOutput {
     pub state: ToiState,
     pub point: Vec2,
@@ -656,6 +802,10 @@ pub struct ToiOutput {
 #[must_use]
 pub fn time_of_impact(input: ToiInput) -> ToiOutput {
     ensure_runtime_initialized();
+    assert!(
+        input.sweep_a.is_valid() && input.sweep_b.is_valid() && valid_fraction(input.max_fraction),
+        "invalid time-of-impact input"
+    );
     let raw = ffi::b2TOIInput {
         proxyA: *raw_proxy(&input.proxy_a),
         proxyB: *raw_proxy(&input.proxy_b),
@@ -682,6 +832,92 @@ pub fn time_of_impact(input: ToiInput) -> ToiOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::catch_unwind;
+
+    #[test]
+    fn collision_inputs_reject_invalid_geometry_and_transforms() {
+        let circle = Circle::unit(1.0);
+        let capsule = Capsule::new(Vec2::ZERO, Vec2::Y, 0.5);
+        let degenerate_capsule = Capsule::new(Vec2::ZERO, Vec2::ZERO, 0.5);
+        let degenerate_segment = Segment::new(Vec2::ZERO, Vec2::ZERO);
+        let chain = ChainSegment::new([f32::NAN, 0.0], Vec2::X, -Vec2::X, Vec2::ZERO);
+        let polygon = Polygon::square(1.0);
+        let transform = Transform::IDENTITY;
+        for result in [
+            catch_unwind(|| collide_circles(&circle, &Circle::unit(-1.0), transform)),
+            catch_unwind(|| {
+                collide_circles(
+                    &circle,
+                    &circle,
+                    Transform::new([f32::NAN, 0.0], Rot::IDENTITY),
+                )
+            }),
+            catch_unwind(|| collide_capsules(&capsule, &degenerate_capsule, transform)),
+            catch_unwind(|| collide_polygon_and_capsule(&polygon, &degenerate_capsule, transform)),
+            catch_unwind(|| collide_segment_and_capsule(&degenerate_segment, &capsule, transform)),
+            catch_unwind(|| collide_segment_and_polygon(&degenerate_segment, &polygon, transform)),
+            catch_unwind(|| collide_chain_segment_and_circle(&chain, &circle, transform)),
+        ] {
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn casts_and_sweeps_reject_invalid_motion() {
+        let circle = Circle::unit(1.0);
+        let proxy = ShapeProxy::from_circle(&circle);
+        let transform = Transform::new(Vec2::ZERO, Rot { c: 0.0, s: 0.0 });
+        let shape = ShapeCastInput::new(proxy, Vec2::X);
+        let pair = ShapeCastPairInput::new(proxy, proxy, Transform::IDENTITY, Vec2::X);
+        assert!(catch_unwind(|| cast_shape_circle(&circle, shape.max_fraction(-1.0))).is_err());
+        assert!(
+            catch_unwind(|| cast_shape_circle(
+                &circle,
+                ShapeCastInput::new(proxy, [f32::INFINITY, 0.0])
+            ))
+            .is_err()
+        );
+        assert!(catch_unwind(|| cast_shape(pair.max_fraction(f32::NAN))).is_err());
+        assert!(
+            catch_unwind(|| cast_shape(ShapeCastPairInput::new(proxy, proxy, transform, Vec2::X)))
+                .is_err()
+        );
+        assert!(
+            catch_unwind(|| shape_distance(
+                DistanceInput::new(proxy, proxy, transform),
+                &mut SimplexCache::new()
+            ))
+            .is_err()
+        );
+
+        let sweep = Sweep::default();
+        let bad_center = Sweep::new(
+            [f32::INFINITY, 0.0],
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Rot::IDENTITY,
+            Rot::IDENTITY,
+        );
+        let bad_rotation = Sweep::new(
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Rot::IDENTITY,
+            transform.q,
+        );
+        assert!(catch_unwind(|| sweep.transform_at(f32::NAN)).is_err());
+        assert!(catch_unwind(|| bad_center.transform_at(0.5)).is_err());
+        assert!(
+            catch_unwind(|| time_of_impact(ToiInput::new(proxy, proxy, sweep, bad_rotation)))
+                .is_err()
+        );
+        assert!(
+            catch_unwind(|| time_of_impact(
+                ToiInput::new(proxy, proxy, sweep, sweep).max_fraction(-1.0)
+            ))
+            .is_err()
+        );
+    }
 
     #[test]
     fn cast_rays_against_each_geometry() {
@@ -708,7 +944,7 @@ mod tests {
         let back = RayCastInput::new([3.0, 0.0], [-6.0, 0.0]);
         assert!(!cast_ray_segment(&segment, back, true).hit);
         assert!(cast_ray_segment(&segment, back, false).hit);
-        assert!(!cast_ray_circle(&circle, input.with_max_fraction(0.25)).hit);
+        assert!(!cast_ray_circle(&circle, input.max_fraction(0.25)).hit);
         let inside = cast_ray_circle(&circle, RayCastInput::new(Vec2::ZERO, [6.0, 0.0]));
         assert!(inside.hit);
         assert_eq!(inside.fraction, 0.0);
@@ -746,7 +982,7 @@ mod tests {
         let output = cast_shape_segment(&segment, input);
         assert!(output.hit);
         assert!((output.fraction - 2.5 / 6.0).abs() < 0.002);
-        assert!(!cast_shape(pair.with_max_fraction(0.2)).hit);
+        assert!(!cast_shape(pair.max_fraction(0.2)).hit);
         let touching = ShapeCastPairInput {
             transform_b_in_a: Transform::new([-1.495, 0.0], Rot::IDENTITY),
             ..pair
@@ -760,7 +996,7 @@ mod tests {
         assert!(overlap.hit);
         assert_eq!(overlap.fraction, 0.0);
         assert_eq!(overlap.normal, Vec2::ZERO);
-        let allowed = cast_shape(touching.with_can_encroach(true));
+        let allowed = cast_shape(touching.can_encroach(true));
         assert!(allowed.hit && allowed.fraction > 0.0);
     }
 
@@ -824,7 +1060,7 @@ mod tests {
         assert_eq!(cache.count(), 2);
         assert!(cache.index_b().iter().any(|&index| index > 0));
         assert_eq!(core.distance, 3.0);
-        let surface = shape_distance(input.with_radii(true), &mut cache);
+        let surface = shape_distance(input.use_radii(true), &mut cache);
         assert_eq!(surface.point_a, Vec2::X);
         assert_eq!(surface.point_b, Vec2::new(3.0, 0.0));
         assert_eq!(surface.distance, 2.0);
@@ -862,7 +1098,7 @@ mod tests {
         assert!((hit.point.x - 0.5).abs() < 0.01);
         assert_eq!(hit.normal, Vec2::X);
 
-        let miss = time_of_impact(input.with_max_fraction(0.25));
+        let miss = time_of_impact(input.max_fraction(0.25));
         assert_eq!(miss.state, ToiState::Separated);
         assert_eq!(miss.fraction, 0.25);
         let overlap = time_of_impact(ToiInput::new(proxy, proxy, sweep_a, sweep_a));

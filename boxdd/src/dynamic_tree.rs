@@ -1,8 +1,10 @@
 //! Standalone dynamic AABB tree for broad-phase spatial queries.
 
 use core::ffi::c_void;
+use core::fmt;
+use core::num::NonZeroU64;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 
 use boxdd_sys::ffi;
@@ -14,7 +16,7 @@ use crate::core::callback_guard::SyncPanicSlot;
 use crate::core::global::{ensure_runtime_initialized, huge_length};
 use crate::{Aabb, Vec2};
 
-static NEXT_PROXY_ID: AtomicI32 = AtomicI32::new(0);
+static NEXT_PROXY_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn valid_tree_capacity(capacity: i32) -> bool {
     // Box2D stores two 32-byte nodes per proxy and uses 30-bit node indices.
@@ -29,10 +31,11 @@ fn valid_proxy_bounds(aabb: Aabb) -> bool {
 
 /// A proxy handle valid until that proxy is destroyed. Tree rebuilds preserve handles.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TreeProxyId(i32);
+pub struct TreeProxyId(NonZeroU64);
 
 /// Sweep an AABB from its starting bounds along a translation in the tree's frame.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TreeBoxCastInput {
     pub aabb: Aabb,
     pub translation: Vec2,
@@ -50,7 +53,7 @@ impl TreeBoxCastInput {
     }
 
     #[must_use]
-    pub const fn with_max_fraction(mut self, max_fraction: f32) -> Self {
+    pub const fn max_fraction(mut self, max_fraction: f32) -> Self {
         self.max_fraction = max_fraction;
         self
     }
@@ -58,6 +61,7 @@ impl TreeBoxCastInput {
 
 /// Controls traversal after a broad-phase cast reports a candidate.
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TreeCastControl {
     Ignore,
     Terminate,
@@ -67,12 +71,13 @@ pub enum TreeCastControl {
 }
 
 impl TreeCastControl {
-    fn into_raw(self) -> f32 {
+    fn into_raw(self, max_fraction: f32) -> f32 {
         match self {
             // Negative results keep the current maxFraction, including a zero-length cast.
             Self::Ignore | Self::Continue => -1.0,
             Self::Terminate => 0.0,
-            Self::Clip(fraction) => fraction,
+            Self::Clip(fraction) if fraction.is_finite() => fraction.clamp(0.0, max_fraction),
+            Self::Clip(_) => -1.0,
         }
     }
 }
@@ -89,6 +94,15 @@ pub struct DynamicTree {
 // SAFETY: The native allocation is exclusively owned and has no thread affinity or callbacks
 // that outlive a call. NonNull keeps DynamicTree !Sync.
 unsafe impl Send for DynamicTree {}
+
+impl fmt::Debug for DynamicTree {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DynamicTree")
+            .field("proxy_count", &self.proxy_count())
+            .finish()
+    }
+}
 
 impl DynamicTree {
     /// Create an empty tree with an initial proxy capacity hint.
@@ -108,14 +122,19 @@ impl DynamicTree {
         }
     }
 
+    /// Return whether `proxy` currently belongs to this tree.
+    #[must_use]
+    pub fn is_valid(&self, proxy: TreeProxyId) -> bool {
+        self.slots.contains_key(&proxy)
+    }
+
     /// Insert a proxy with the given bounds, category bits, and application data.
     pub fn create_proxy(&mut self, aabb: Aabb, category_bits: u64, user_data: u64) -> TreeProxyId {
         assert!(valid_proxy_bounds(aabb), "invalid proxy bounds");
-        let id = TreeProxyId(
-            NEXT_PROXY_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("tree proxy ID space exhausted"),
-        );
+        let raw = NEXT_PROXY_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("tree proxy ID space exhausted");
+        let id = TreeProxyId(NonZeroU64::new(raw).expect("tree proxy IDs start at one"));
         self.insert_proxy(id, aabb, category_bits, user_data);
         self.needs_rebuild = true;
         id
@@ -212,7 +231,7 @@ impl DynamicTree {
     }
 
     /// Visit all overlapping proxies regardless of their category bits. Return `false` to stop.
-    pub fn overlap_aabb_all<F: FnMut(TreeProxyId, u64) -> bool>(
+    pub fn overlap_aabb_unfiltered<F: FnMut(TreeProxyId, u64) -> bool>(
         &self,
         aabb: Aabb,
         callback: F,
@@ -246,13 +265,13 @@ impl DynamicTree {
     }
 
     /// Collect unfiltered overlaps, replacing the contents of `out`.
-    pub fn overlap_aabb_all_into(
+    pub fn overlap_aabb_unfiltered_into(
         &self,
         aabb: Aabb,
         out: &mut Vec<(TreeProxyId, u64)>,
     ) -> TreeStats {
         out.clear();
-        self.overlap_aabb_all(aabb, |id, data| {
+        self.overlap_aabb_unfiltered(aabb, |id, data| {
             out.push((id, data));
             true
         })
@@ -265,6 +284,14 @@ impl DynamicTree {
         mask_bits: u64,
         callback: F,
     ) -> TreeStats {
+        assert!(
+            input.origin.is_finite()
+                && input.translation.is_finite()
+                && input.max_fraction.is_finite()
+                && input.max_fraction >= 0.0
+                && (input.origin + input.translation * input.max_fraction).is_finite(),
+            "invalid tree ray input"
+        );
         let input = input.into_raw();
         let mut context = TreeCallback::new(&self.ids, callback);
         let stats = unsafe {
@@ -287,11 +314,16 @@ impl DynamicTree {
         mask_bits: u64,
         callback: F,
     ) -> TreeStats {
+        let shift = input.translation * input.max_fraction;
+        let shifted = Aabb::new(input.aabb.lower + shift, input.aabb.upper + shift);
         assert!(
             input.aabb.is_valid()
+                && valid_proxy_bounds(input.aabb)
                 && input.translation.is_finite()
                 && input.max_fraction.is_finite()
-                && input.max_fraction >= 0.0,
+                && input.max_fraction >= 0.0
+                && shift.is_finite()
+                && valid_proxy_bounds(shifted),
             "invalid box cast input"
         );
         let input = ffi::b2BoxCastInput {
@@ -435,6 +467,12 @@ impl Drop for DynamicTree {
     }
 }
 
+impl Default for DynamicTree {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 struct TreeCallback<'a, F> {
     ids: &'a [Option<TreeProxyId>],
     callback: F,
@@ -494,7 +532,7 @@ unsafe extern "C" fn ray_callback<
             id,
             user_data,
         )
-        .into_raw()
+        .into_raw(input.maxFraction)
     })
 }
 
@@ -519,7 +557,7 @@ unsafe extern "C" fn box_callback<
             id,
             user_data,
         )
-        .into_raw()
+        .into_raw(input.maxFraction)
     })
 }
 
@@ -611,7 +649,7 @@ mod tests {
         assert_eq!(out, [(second, 8)]);
         assert_eq!(stats.leaf_visits, 1);
         assert!(stats.node_visits > 0);
-        let stats = tree.overlap_aabb_all_into(aabb, &mut out);
+        let stats = tree.overlap_aabb_unfiltered_into(aabb, &mut out);
         assert_eq!(stats.leaf_visits, 3);
         assert_eq!(out.len(), 3);
         assert!(
@@ -619,7 +657,7 @@ mod tests {
         );
         assert_eq!(out.capacity(), capacity);
         let mut visits = 0;
-        tree.overlap_aabb_all(aabb, |_, _| {
+        tree.overlap_aabb_unfiltered(aabb, |_, _| {
             visits += 1;
             false
         });
@@ -631,8 +669,8 @@ mod tests {
         let mut tree = DynamicTree::new(2);
         let first = tree.create_proxy(box_at(2.0, 0.0), 0b01, 7);
         let second = tree.create_proxy(box_at(4.0, 0.0), 0b10, 8);
-        let ray = TreeRayCastInput::new([0.0, 0.0], (10.0, 0.0)).with_max_fraction(0.75);
-        let sweep = TreeBoxCastInput::new(box_at(0.0, 0.0), [10.0, 0.0]).with_max_fraction(0.75);
+        let ray = TreeRayCastInput::new([0.0, 0.0], (10.0, 0.0)).max_fraction(0.75);
+        let sweep = TreeBoxCastInput::new(box_at(0.0, 0.0), [10.0, 0.0]).max_fraction(0.75);
         let mut out = Vec::with_capacity(4);
         let capacity = out.capacity();
         let stats = tree.cast_ray_into(ray, 0b01, &mut out);
@@ -673,13 +711,68 @@ mod tests {
         let second = tree.create_proxy(aabb, 1, 20);
         let mut hits = Vec::new();
 
-        let ray = TreeRayCastInput::new(Vec2::ZERO, Vec2::X).with_max_fraction(0.0);
+        let ray = TreeRayCastInput::new(Vec2::ZERO, Vec2::X).max_fraction(0.0);
         assert_eq!(tree.cast_ray_into(ray, 1, &mut hits).leaf_visits, 2);
         assert!(hits.contains(&(first, 10)) && hits.contains(&(second, 20)));
 
-        let sweep = TreeBoxCastInput::new(aabb, Vec2::X).with_max_fraction(0.0);
+        let sweep = TreeBoxCastInput::new(aabb, Vec2::X).max_fraction(0.0);
         assert_eq!(tree.cast_box_into(sweep, 1, &mut hits).leaf_visits, 2);
         assert!(hits.contains(&(first, 10)) && hits.contains(&(second, 20)));
+    }
+
+    #[test]
+    fn tree_callbacks_can_query_worlds_and_preserve_clip_limits() {
+        use crate::{BodyDef, Circle, Position, QueryFilter, ShapeDef, World};
+
+        let mut world = World::default();
+        let body = world.create_body(BodyDef::static_body().position([2.0, 0.0]));
+        let shape = world
+            .create_circle_shape(body, ShapeDef::default(), Circle::unit(1.0))
+            .unwrap();
+        let mut tree = DynamicTree::default();
+        let aabb = Aabb::new([1.0, -1.0], [3.0, 1.0]);
+        let proxy = tree.create_proxy(aabb, 1, 42);
+        assert!(tree.is_valid(proxy));
+        for fraction in [f32::NAN, 100.0] {
+            let mut visits = 0;
+            tree.cast_ray(
+                TreeRayCastInput::new(Vec2::ZERO, [6.0, 0.0]).max_fraction(0.5),
+                1,
+                |input, id, user_data| {
+                    assert_eq!((input.max_fraction, id, user_data), (0.5, proxy, 42));
+                    assert_eq!(
+                        world
+                            .cast_ray_closest(Position::ZERO, [6.0, 0.0], QueryFilter::all())
+                            .unwrap()
+                            .shape_id,
+                        shape
+                    );
+                    assert!(world.is_body_valid(body));
+                    visits += 1;
+                    TreeCastControl::Clip(fraction)
+                },
+            );
+            assert_eq!(visits, 1);
+        }
+        tree.destroy_proxy(proxy);
+        assert!(!tree.is_valid(proxy));
+    }
+
+    #[test]
+    fn box_cast_rejects_overflowing_motion_and_shifted_bounds() {
+        let tree = DynamicTree::default();
+        let at_limit = Aabb::new([f32::MAX, 0.0], [f32::MAX, 1.0]);
+        for input in [
+            TreeBoxCastInput::new(box_at(0.0, 0.0), [f32::MAX, 0.0]).max_fraction(2.0),
+            TreeBoxCastInput::new(at_limit, [f32::MAX, 0.0]),
+        ] {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    tree.cast_box(input, 1, |_, _, _| unreachable!())
+                }))
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -695,7 +788,7 @@ mod tests {
             tree.overlap_aabb(aabb, 1, |_, _| panic_any(42_u32))
         })));
         assert_panic(catch_unwind(AssertUnwindSafe(|| {
-            tree.overlap_aabb_all(aabb, |_, _| panic_any(42_u32))
+            tree.overlap_aabb_unfiltered(aabb, |_, _| panic_any(42_u32))
         })));
         let ray = TreeRayCastInput::new([-1.0, 0.0], [2.0, 0.0]);
         assert_panic(catch_unwind(AssertUnwindSafe(|| {

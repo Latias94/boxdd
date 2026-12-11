@@ -24,7 +24,7 @@ fn main() -> boxdd::Result<()> {
     world.create_polygon_shape(
         platform,
         ShapeDef::default(),
-        Polygon::rounded_box(1.0, 0.2, 0.1),
+        Polygon::try_rounded_box(1.0, 0.2, 0.1)?,
     )?;
 
     let payload = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 4.0)));
@@ -60,9 +60,9 @@ fn main() -> boxdd::Result<()> {
     }
 
     // The body mass comes from the density and geometry of its shapes.
-    let body = world.body(payload).expect("payload body");
-    let data = body.user_data::<Payload>().expect("payload metadata");
     let marker = world.shape(marker).expect("marker");
+    let body = marker.body();
+    let data = body.user_data::<Payload>().expect("payload metadata");
     let label = marker.user_data::<&str>().expect("marker label");
     let deck_x = world.body(platform).expect("moving platform").position().x;
     println!(

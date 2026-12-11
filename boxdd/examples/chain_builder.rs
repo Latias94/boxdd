@@ -17,8 +17,8 @@ fn main() -> boxdd::Result<()> {
 
     // The tiles overlap by 0.002 m at the seam. Welding within 0.01 m makes
     // the two inner edges coincide so the builder can cancel them.
-    let tile = Polygon::box_(1.0, 0.5);
-    let neighbor = Polygon::offset_box(1.0, 0.5, [1.998, 0.0], Rot::IDENTITY);
+    let tile = Polygon::try_box(1.0, 0.5)?;
+    let neighbor = Polygon::try_offset_box(1.0, 0.5, [1.998, 0.0], Rot::IDENTITY)?;
     let result = compute_chains(&[tile, neighbor], 0.01)?;
     assert_eq!(result.status, ChainStatus::Success);
     assert_eq!(result.chains.len(), 1);

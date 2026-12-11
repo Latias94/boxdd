@@ -3,10 +3,25 @@
 //! - [`World`] is the sole owner of a simulation and is [`Send`] (and `!Sync`).
 //! - Creation returns compact, copyable, world-branded handles ([`BodyId`], [`ShapeId`],
 //!   [`JointId`], [`ChainId`], [`ContactId`]).
-//! - Read-only access (`world.body(id)`, spatial queries, `debug_draw`) takes `&World`, allowing
-//!   shared borrows on the owning thread. Mutation takes `&mut World`.
+//! - Read-only access takes `&World`. Spatial query and debug-draw callbacks can inspect the
+//!   world that invoked them. Step callbacks run while Box2D owns the simulation state and
+//!   receive IDs and geometry for making decisions.
 //! - Optional `double-precision` switches [`WorldScalar`] from `f32` to `f64` across both Rust
 //!   and the vendored C library while keeping [`Vec2`] and [`Transform`] local `f32`.
+//!
+//! ```
+//! use boxdd::prelude::*;
+//!
+//! let mut world = World::default();
+//! let body = world.try_create_body(BodyDef::static_body().name("wall"))?;
+//! world.create_polygon_shape(body, ShapeDef::default(), Polygon::try_square(0.5)?)?;
+//! world.cast_ray([-2.0, 0.0], [4.0, 0.0], QueryFilter::all(), |hit| {
+//!     let shape = world.shape(hit.shape_id).expect("live ray hit");
+//!     assert_eq!(shape.body().name(), "wall");
+//!     CastControl::Clip(hit.fraction)
+//! });
+//! # Ok::<(), boxdd::Error>(())
+//! ```
 
 const _: () = assert!(
     boxdd_sys::IS_DOUBLE_PRECISION == cfg!(feature = "double-precision"),
@@ -47,7 +62,8 @@ pub use crate::contact::{
     ContactData, LocalManifold, LocalManifoldPoint, MAX_MANIFOLD_POINTS, Manifold, ManifoldPoint,
 };
 pub use crate::core::global::{
-    length_units_per_meter, set_assert_callback, set_length_units_per_meter, set_log_callback,
+    clear_assert_callback, clear_log_callback, length_units_per_meter, set_assert_callback,
+    set_length_units_per_meter, set_log_callback,
 };
 pub use crate::debug_draw::{
     DebugDraw, DebugDrawCmd, DebugDrawOptions, DebugDrawRecorder, HexColor,
@@ -87,7 +103,7 @@ pub use crate::shapes::{
     Circle, Hull, MAX_POLYGON_VERTICES, Polygon, Segment, ShapeDef, ShapeMut, ShapeProxy, ShapeRef,
     ShapeType, WorldCastOutput, compute_chains,
 };
-pub use crate::tuning::{ConstraintTuning, MassData, SurfaceMaterial};
+pub use crate::tuning::{ConstraintTuning, ContactTuning, MassData, SurfaceMaterial};
 pub use crate::world::extras::ExplosionDef;
 pub use crate::world::{
     Counters, MAX_WORKERS, Profile, StepTask, TaskType, World, WorldCapacity, WorldDef,

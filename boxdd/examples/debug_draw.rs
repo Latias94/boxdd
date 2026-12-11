@@ -1,8 +1,8 @@
 //! Inspect draw callbacks and collect owned commands for a renderer.
 
 use boxdd::{
-    BodyDef, Circle, DebugDraw, DebugDrawCmd, DebugDrawOptions, HexColor, Polygon, Position,
-    ShapeDef, Vec2, World, WorldTransform,
+    BodyDef, Circle, DebugDraw, DebugDrawCmd, DebugDrawOptions, DebugDrawRecorder, HexColor,
+    Polygon, Position, ShapeDef, Vec2, World, WorldTransform,
 };
 
 #[derive(Default)]
@@ -27,8 +27,9 @@ fn inspect(world: &mut World) {
     world.debug_draw(&mut counter, options);
 
     // Keep the command vector between frames so polygon vertices can reuse their buffers.
-    let mut commands = Vec::new();
-    world.debug_draw_collect_into(options, &mut commands);
+    let mut recorder = DebugDrawRecorder::new();
+    world.debug_draw(&mut recorder, options);
+    let mut commands = recorder.into_commands();
     world.step(1.0 / 60.0, 4);
     world.debug_draw_collect_into(options, &mut commands);
     let center = commands

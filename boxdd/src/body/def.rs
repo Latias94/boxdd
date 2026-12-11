@@ -53,7 +53,7 @@ pub struct BodyDef {
     /// Optional debug name, truncated to Box2D's byte limit at a UTF-8 boundary.
     pub name: Option<String>,
     pub fixed_rotation: bool,
-    pub enable_sleep: bool,
+    pub enable_sleeping: bool,
     pub is_awake: bool,
     pub is_bullet: bool,
     pub is_enabled: bool,
@@ -78,7 +78,7 @@ impl Default for BodyDef {
             safety_factor: raw.safetyFactor,
             name: None,
             fixed_rotation: raw.fixedRotation,
-            enable_sleep: raw.enableSleep,
+            enable_sleeping: raw.enableSleep,
             is_awake: raw.isAwake,
             is_bullet: raw.isBullet,
             is_enabled: raw.isEnabled,
@@ -177,8 +177,8 @@ impl BodyDef {
     }
 
     #[must_use]
-    pub fn enable_sleep(mut self, flag: bool) -> Self {
-        self.enable_sleep = flag;
+    pub fn enable_sleeping(mut self, flag: bool) -> Self {
+        self.enable_sleeping = flag;
         self
     }
 
@@ -225,7 +225,7 @@ impl BodyDef {
         raw.sleepThreshold = self.sleep_threshold;
         raw.safetyFactor = self.safety_factor;
         raw.fixedRotation = self.fixed_rotation;
-        raw.enableSleep = self.enable_sleep;
+        raw.enableSleep = self.enable_sleeping;
         raw.isAwake = self.is_awake;
         raw.isBullet = self.is_bullet;
         raw.isEnabled = self.is_enabled;

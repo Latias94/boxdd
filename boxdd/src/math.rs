@@ -109,6 +109,30 @@ impl Vec2 {
 
     #[inline]
     #[must_use]
+    pub fn distance_squared(self, rhs: Self) -> f32 {
+        (self - rhs).length_squared()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn perp_left(self) -> Self {
+        Self::new(-self.y, self.x)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn perp_right(self) -> Self {
+        Self::new(self.y, -self.x)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn lerp(self, rhs: Self, fraction: f32) -> Self {
+        self + (rhs - self) * fraction
+    }
+
+    #[inline]
+    #[must_use]
     /// Normalize a finite nonzero vector. Returns zero for a zero or non-finite vector.
     pub fn normalize_or_zero(self) -> Self {
         let scale = self.x.abs().max(self.y.abs());
@@ -317,6 +341,25 @@ impl Position {
         (dx * dx + dy * dy).sqrt()
     }
 
+    #[inline]
+    #[must_use]
+    pub fn distance_squared(self, other: impl Into<Self>) -> WorldScalar {
+        let other = other.into();
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        dx * dx + dy * dy
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn lerp(self, other: impl Into<Self>, fraction: WorldScalar) -> Self {
+        let other = other.into();
+        Self::new(
+            self.x + (other.x - self.x) * fraction,
+            self.y + (other.y - self.y) * fraction,
+        )
+    }
+
     /// Convert to a local `f32` [`Vec2`] (exact in single precision; narrowing in double precision).
     #[inline]
     #[must_use]
@@ -386,6 +429,20 @@ impl From<Position> for Vec2 {
     #[inline]
     fn from(p: Position) -> Self {
         Self { x: p.x, y: p.y }
+    }
+}
+
+impl From<Position> for [WorldScalar; 2] {
+    #[inline]
+    fn from(position: Position) -> Self {
+        [position.x, position.y]
+    }
+}
+
+impl From<Position> for (WorldScalar, WorldScalar) {
+    #[inline]
+    fn from(position: Position) -> Self {
+        (position.x, position.y)
     }
 }
 
@@ -511,6 +568,40 @@ impl Rot {
 
     #[inline]
     #[must_use]
+    pub const fn x_axis(self) -> Vec2 {
+        Vec2::new(self.c, self.s)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn y_axis(self) -> Vec2 {
+        Vec2::new(-self.s, self.c)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn relative_angle(self, other: Self) -> f32 {
+        atan2(
+            self.c * other.s - self.s * other.c,
+            self.c * other.c + self.s * other.s,
+        )
+    }
+
+    /// Normalize the linear blend of these rotations on the unit circle. Exactly opposite
+    /// rotations blend to the identity at the midpoint.
+    #[inline]
+    #[must_use]
+    pub fn nlerp(self, other: Self, fraction: f32) -> Self {
+        let remainder = 1.0 - fraction;
+        Self::from_cos_sin(
+            remainder * self.c + fraction * other.c,
+            remainder * self.s + fraction * other.s,
+        )
+        .normalize()
+    }
+
+    #[inline]
+    #[must_use]
     pub fn normalize(self) -> Self {
         let unit = Vec2::new(self.c, self.s).normalize_or_zero();
         if unit == Vec2::ZERO {
@@ -521,7 +612,7 @@ impl Rot {
     }
 
     #[inline]
-    pub(crate) fn is_finite(self) -> bool {
+    pub fn is_finite(self) -> bool {
         self.c.is_finite() && self.s.is_finite()
     }
 
@@ -552,6 +643,12 @@ impl Rot {
             c: self.c,
             s: -self.s,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn inv_mul(self, other: Self) -> Self {
+        self.inverse() * other
     }
 }
 
@@ -628,6 +725,29 @@ impl Transform {
     pub fn inv_transform_point(self, v: impl Into<Vec2>) -> Vec2 {
         self.q.inv_rotate_vec(v.into() - self.p)
     }
+
+    #[inline]
+    #[must_use]
+    pub fn inv_mul(self, other: Self) -> Self {
+        Self::new(
+            self.q.inv_rotate_vec(other.p - self.p),
+            self.q.inv_mul(other.q),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.p.is_finite() && self.q.is_valid()
+    }
+}
+
+impl Mul<Transform> for Transform {
+    type Output = Self;
+
+    fn mul(self, local: Transform) -> Self::Output {
+        Self::new(self.transform_point(local.p), self.q * local.q)
+    }
 }
 
 impl From<ffi::b2Transform> for Transform {
@@ -699,6 +819,36 @@ impl WorldTransform {
         self.q
             .inv_rotate_vec(world_point.into().relative_to(self.p))
     }
+
+    #[inline]
+    #[must_use]
+    pub fn inv_mul(self, other: Self) -> Transform {
+        Transform::new(
+            self.q.inv_rotate_vec(other.p.relative_to(self.p)),
+            self.q.inv_mul(other.q),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn mul(self, local: Transform) -> Self {
+        Self::new(self.transform_point(local.p), self.q * local.q)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.p.is_finite() && self.q.is_valid()
+    }
+}
+
+impl Mul<Transform> for WorldTransform {
+    type Output = Self;
+
+    fn mul(self, local: Transform) -> Self::Output {
+        WorldTransform::mul(self, local)
+    }
 }
 
 impl From<Transform> for WorldTransform {
@@ -738,6 +888,62 @@ impl From<WorldTransform> for ffi::b2WorldTransform {
 pub struct Mat22 {
     pub cx: Vec2,
     pub cy: Vec2,
+}
+
+impl Mat22 {
+    pub const IDENTITY: Self = Self {
+        cx: Vec2::X,
+        cy: Vec2::Y,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn new(cx: Vec2, cy: Vec2) -> Self {
+        Self { cx, cy }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mul_vec(self, vector: impl Into<Vec2>) -> Vec2 {
+        let vector = vector.into();
+        self.cx * vector.x + self.cy * vector.y
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn inverse(self) -> Self {
+        let a = self.cx.x;
+        let b = self.cy.x;
+        let c = self.cx.y;
+        let d = self.cy.y;
+        let determinant = a * d - b * c;
+        let determinant = if determinant != 0.0 {
+            determinant.recip()
+        } else {
+            0.0
+        };
+        Self::new(
+            Vec2::new(determinant * d, -determinant * c),
+            Vec2::new(-determinant * b, determinant * a),
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn solve(self, vector: impl Into<Vec2>) -> Vec2 {
+        let vector = vector.into();
+        let (a, b, c, d) = (self.cx.x, self.cy.x, self.cx.y, self.cy.y);
+        let determinant = a * d - b * c;
+        let inverse = if determinant != 0.0 {
+            determinant.recip()
+        } else {
+            0.0
+        };
+        Vec2::new(
+            inverse * (d * vector.x - b * vector.y),
+            inverse * (a * vector.y - c * vector.x),
+        )
+    }
 }
 
 impl From<ffi::b2Mat22> for Mat22 {
@@ -813,6 +1019,25 @@ impl Aabb {
 
     #[inline]
     #[must_use]
+    pub fn contains(self, other: Self) -> bool {
+        self.lower.x <= other.lower.x
+            && self.lower.y <= other.lower.y
+            && other.upper.x <= self.upper.x
+            && other.upper.y <= self.upper.y
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn contains_point(self, point: impl Into<Vec2>) -> bool {
+        let point = point.into();
+        self.lower.x <= point.x
+            && self.lower.y <= point.y
+            && point.x <= self.upper.x
+            && point.y <= self.upper.y
+    }
+
+    #[inline]
+    #[must_use]
     pub fn overlaps(self, other: Self) -> bool {
         self.lower.x <= other.upper.x
             && self.upper.x >= other.lower.x
@@ -879,6 +1104,12 @@ impl Plane {
     #[must_use]
     pub fn is_valid(self) -> bool {
         unsafe { ffi::b2IsValidPlane(self.into()) }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn separation(self, point: impl Into<Vec2>) -> f32 {
+        self.normal.dot(point.into()) - self.offset
     }
 }
 
@@ -953,10 +1184,14 @@ pub fn compute_cos_sin(radians: f32) -> CosSin {
 #[inline]
 #[must_use]
 pub fn rotation_between_unit_vectors(v1: impl Into<Vec2>, v2: impl Into<Vec2>) -> Rot {
-    ensure_native_hooks_initialized();
-    Rot::from(unsafe {
-        ffi::b2ComputeRotationBetweenUnitVectors(v1.into().into(), v2.into().into())
-    })
+    let v1 = v1.into().normalize_or_zero();
+    let v2 = v2.into().normalize_or_zero();
+    if v1 == Vec2::ZERO || v2 == Vec2::ZERO {
+        Rot::IDENTITY
+    } else {
+        ensure_native_hooks_initialized();
+        Rot::from(unsafe { ffi::b2ComputeRotationBetweenUnitVectors(v1.into(), v2.into()) })
+    }
 }
 
 /// Validate a float using Box2D's `b2IsValidFloat`.
@@ -1030,6 +1265,7 @@ mod bytemuck_interop {
         assert!(size_of::<CosSin>() == 2 * size_of::<f32>());
         assert!(size_of::<Rot>() == 2 * size_of::<f32>());
         assert!(size_of::<Transform>() == size_of::<Vec2>() + size_of::<Rot>());
+        assert!(size_of::<WorldTransform>() == size_of::<Position>() + size_of::<Rot>());
         assert!(size_of::<Mat22>() == 2 * size_of::<Vec2>());
         assert!(size_of::<Aabb>() == 2 * size_of::<Vec2>());
         assert!(size_of::<Plane>() == size_of::<Vec2>() + size_of::<f32>());
@@ -1047,6 +1283,8 @@ mod bytemuck_interop {
     unsafe impl bytemuck::Pod for Rot {}
     unsafe impl bytemuck::Zeroable for Transform {}
     unsafe impl bytemuck::Pod for Transform {}
+    unsafe impl bytemuck::Zeroable for WorldTransform {}
+    unsafe impl bytemuck::Pod for WorldTransform {}
     unsafe impl bytemuck::Zeroable for Mat22 {}
     unsafe impl bytemuck::Pod for Mat22 {}
     unsafe impl bytemuck::Zeroable for Aabb {}
@@ -1070,6 +1308,20 @@ mod glam_interop {
         #[inline]
         fn from(v: Vec2) -> Self {
             Self::new(v.x, v.y)
+        }
+    }
+
+    impl From<Mat22> for glam::Mat2 {
+        #[inline]
+        fn from(matrix: Mat22) -> Self {
+            Self::from_cols(matrix.cx.into(), matrix.cy.into())
+        }
+    }
+
+    impl From<glam::Mat2> for Mat22 {
+        #[inline]
+        fn from(matrix: glam::Mat2) -> Self {
+            Self::new(matrix.x_axis.into(), matrix.y_axis.into())
         }
     }
 
@@ -1104,6 +1356,14 @@ mod glam_interop {
             Self::new(p.x, p.y)
         }
     }
+
+    #[cfg(not(feature = "double-precision"))]
+    impl From<Position> for glam::DVec2 {
+        #[inline]
+        fn from(p: Position) -> Self {
+            Self::new(f64::from(p.x), f64::from(p.y))
+        }
+    }
 }
 
 #[cfg(feature = "nalgebra")]
@@ -1121,6 +1381,35 @@ mod nalgebra_interop {
         #[inline]
         fn from(v: Vec2) -> Self {
             Self::new(v.x, v.y)
+        }
+    }
+
+    impl From<nalgebra::Point2<f32>> for Vec2 {
+        #[inline]
+        fn from(point: nalgebra::Point2<f32>) -> Self {
+            Self::new(point.x, point.y)
+        }
+    }
+
+    impl From<Vec2> for nalgebra::Point2<f32> {
+        #[inline]
+        fn from(vector: Vec2) -> Self {
+            Self::new(vector.x, vector.y)
+        }
+    }
+
+    impl From<nalgebra::UnitComplex<f32>> for Rot {
+        #[inline]
+        fn from(rotation: nalgebra::UnitComplex<f32>) -> Self {
+            Self::from_cos_sin(rotation.re, rotation.im)
+        }
+    }
+
+    impl From<Rot> for nalgebra::UnitComplex<f32> {
+        #[inline]
+        fn from(rotation: Rot) -> Self {
+            let rotation = rotation.normalize();
+            Self::new_unchecked(nalgebra::Complex::new(rotation.c, rotation.s))
         }
     }
 
@@ -1166,6 +1455,31 @@ mod mint_interop {
         }
     }
 
+    impl From<mint::Point2<f32>> for Vec2 {
+        #[inline]
+        fn from(point: mint::Point2<f32>) -> Self {
+            Self::new(point.x, point.y)
+        }
+    }
+
+    impl From<Vec2> for mint::Point2<f32> {
+        #[inline]
+        fn from(point: Vec2) -> Self {
+            Self {
+                x: point.x,
+                y: point.y,
+            }
+        }
+    }
+
+    impl From<mint::Vector2<f32>> for Position {
+        #[inline]
+        #[allow(clippy::unnecessary_cast)]
+        fn from(vector: mint::Vector2<f32>) -> Self {
+            Self::new(vector.x as WorldScalar, vector.y as WorldScalar)
+        }
+    }
+
     impl From<mint::Point2<f32>> for Position {
         #[inline]
         #[allow(clippy::unnecessary_cast)]
@@ -1187,5 +1501,24 @@ mod mint_interop {
         fn from(p: Position) -> Self {
             Self { x: p.x, y: p.y }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_between_vectors_handles_nonunit_and_invalid_inputs() {
+        let rotation = rotation_between_unit_vectors(2.0 * Vec2::X, 3.0 * Vec2::Y);
+        assert!((rotation.rotate_vec(Vec2::X) - Vec2::Y).length() < 1e-4);
+        assert_eq!(
+            rotation_between_unit_vectors(Vec2::ZERO, Vec2::X),
+            Rot::IDENTITY
+        );
+        assert_eq!(
+            rotation_between_unit_vectors(Vec2::X, [f32::NAN, 0.0]),
+            Rot::IDENTITY
+        );
     }
 }

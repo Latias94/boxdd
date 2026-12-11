@@ -36,6 +36,30 @@ impl BodyEvents {
     }
 }
 
+impl AsRef<[BodyMoveEvent]> for BodyEvents {
+    fn as_ref(&self) -> &[BodyMoveEvent] {
+        &self.move_events
+    }
+}
+
+impl IntoIterator for BodyEvents {
+    type Item = BodyMoveEvent;
+    type IntoIter = std::vec::IntoIter<BodyMoveEvent>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.move_events.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a BodyEvents {
+    type Item = &'a BodyMoveEvent;
+    type IntoIter = slice::Iter<'a, BodyMoveEvent>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// Two responding shapes began touching.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ContactBeginTouchEvent {
@@ -127,6 +151,30 @@ impl JointEvents {
     }
 }
 
+impl AsRef<[JointEvent]> for JointEvents {
+    fn as_ref(&self) -> &[JointEvent] {
+        &self.events
+    }
+}
+
+impl IntoIterator for JointEvents {
+    type Item = JointEvent;
+    type IntoIter = std::vec::IntoIter<JointEvent>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.events.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a JointEvents {
+    type Item = &'a JointEvent;
+    type IntoIter = slice::Iter<'a, JointEvent>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// # Safety
 /// A nonempty input must point to `count` initialized events for the duration of the copy.
 unsafe fn copy_events<T: Copy, E>(events: *const T, count: i32, map: impl FnMut(T) -> E) -> Vec<E> {
@@ -209,6 +257,9 @@ impl World {
     }
 
     /// Copy the last step's joint threshold events.
+    ///
+    /// Box2D 3.3 does not set event bits for joints assigned to the solver's overflow color.
+    /// Those joints can exceed a threshold without producing an event.
     #[must_use]
     pub fn joint_events(&self) -> JointEvents {
         assert_not_in_callback("World::joint_events");

@@ -1,9 +1,6 @@
 //! Slide a query-driven capsule along a wall and clip its incoming velocity.
 
-use boxdd::{
-    BodyDef, Capsule, CollisionPlane, Polygon, Position, QueryFilter, ShapeDef, Vec2, World,
-    clip_vector, solve_planes,
-};
+use boxdd::prelude::*;
 
 fn main() -> boxdd::Result<()> {
     let mut world = World::default();
@@ -16,14 +13,17 @@ fn main() -> boxdd::Result<()> {
     let velocity = Vec2::new(3.0, 1.5);
     let target = position + velocity; // One second of requested motion for this scene.
     let mut planes = Vec::with_capacity(4);
+    let mut contacts = Vec::with_capacity(4);
 
     for _ in 0..4 {
         // Gather planes relative to the current position and constrain the remaining motion.
         planes.clear();
-        world.collide_mover(position, &capsule, filter, |_, contact| {
-            planes.push(CollisionPlane::rigid(contact.plane));
-            true
-        });
+        world.collide_mover_into(position, &capsule, filter, &mut contacts);
+        planes.extend(
+            contacts
+                .iter()
+                .map(|(_, contact)| CollisionPlane::rigid(contact.plane)),
+        );
         let motion = solve_planes(target.relative_to(position), &mut planes).translation;
         let fraction = world.cast_mover(position, &capsule, motion, filter);
         let advance = fraction * motion;

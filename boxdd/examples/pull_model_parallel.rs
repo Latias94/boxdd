@@ -9,7 +9,8 @@ const TIMESTEP: f32 = 1.0 / 60.0;
 
 fn stack(workers: u32) -> boxdd::Result<World> {
     let mut world = World::new(WorldDef::default().worker_count(workers));
-    let ground = world.create_body(BodyDef::static_body().position(Position::new(0.0, -0.5)));
+    let ground =
+        world.try_create_body(BodyDef::static_body().position(Position::new(0.0, -0.5)))?;
     world.create_polygon_shape(ground, ShapeDef::default(), Polygon::box_(9.0, 0.5))?;
 
     // Create enough contacts to give the pull executor batches with multiple tasks.
@@ -26,6 +27,8 @@ fn stack(workers: u32) -> boxdd::Result<World> {
 fn main() -> boxdd::Result<()> {
     let mut serial = stack(1)?;
     let mut parallel = stack(4)?;
+    let tuning = serial.contact_tuning();
+    parallel.set_contact_tuning(tuning);
     let mut parallel_batches = 0;
 
     for frame in 1..=STEPS {

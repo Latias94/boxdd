@@ -4,11 +4,13 @@ use boxdd::{BodyDef, Polygon, Position, ShapeDef, World};
 
 fn main() -> boxdd::Result<()> {
     let mut world = World::default();
-    let ground = world.create_body(BodyDef::static_body().position(Position::new(0.0, -0.5)));
-    world.create_polygon_shape(ground, ShapeDef::default(), Polygon::box_(8.0, 0.5))?;
+    let ground =
+        world.try_create_body(BodyDef::static_body().position(Position::new(0.0, -0.5)))?;
+    world.create_polygon_shape(ground, ShapeDef::default(), Polygon::try_box(8.0, 0.5)?)?;
 
-    let falling_box = world.create_body(BodyDef::dynamic().position(Position::new(0.0, 4.0)));
-    world.create_polygon_shape(falling_box, ShapeDef::default(), Polygon::square(0.5))?;
+    let falling_box =
+        world.try_create_body(BodyDef::dynamic().position(Position::new(0.0, 4.0)))?;
+    world.create_polygon_shape(falling_box, ShapeDef::default(), Polygon::try_square(0.5)?)?;
 
     for _ in 0..120 {
         world.step(1.0 / 60.0, 4);
