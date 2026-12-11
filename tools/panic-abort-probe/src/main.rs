@@ -22,7 +22,7 @@ fn main() {
     let mut world = World::default();
     let body = world.create_body(BodyDef::static_body().position([0.0_f32, 0.0]));
     world
-        .create_circle_shape(body, &ShapeDef::default(), &Circle::unit(0.5))
+        .create_circle_shape(body, ShapeDef::default(), Circle::unit(0.5))
         .expect("probe shape creation");
 
     eprintln!("boxdd-panic-abort-probe: before-query");

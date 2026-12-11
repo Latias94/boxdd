@@ -61,7 +61,7 @@ Run each with `cargo run -p bevy_boxdd --example <name>`.
 | Example | Demonstrates |
 | --- | --- |
 | `falling_box` | Spawn and simulate a dynamic body |
-| `joints` | Update a revolute motor in place |
+| `revolute_motor` | Update a revolute motor in place |
 | `queries` | Ray, overlap, shape cast, capsule mover, and debug commands |
 | `contact_and_sensor_events` | Opt-in messages and a despawned visitor |
 | `chain_terrain` | Open terrain, per-segment materials, and polygon contours |

@@ -80,9 +80,10 @@ jobs:
 
       - name: Clippy
         run: |
-          cargo clippy -p xtask -p boxdd-wasm-smoke --all-targets -- -D warnings
-          cargo clippy -p boxdd -p boxdd-sys --lib --tests -- -D warnings
-          cargo clippy -p boxdd -p boxdd-sys --lib --tests --features double-precision -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p boxdd -p boxdd-sys -p bevy_boxdd --all-targets --features double-precision -- -D warnings
+          cargo clippy -p bevy_boxdd --all-targets --all-features -- -D warnings
+          cargo clippy -p boxdd --all-targets --all-features -- -D warnings
 
       - name: Check API inventory and header parser
         run: |
@@ -115,6 +116,13 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+
+      - name: Check library crates on wasm32-unknown-unknown
+        env:
+          CC_wasm32_unknown_unknown: clang
+        run: |
+          cargo check --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd
+          cargo check --target wasm32-unknown-unknown -p boxdd-sys -p boxdd -p bevy_boxdd --features double-precision
 
       - name: Run both WebAssembly modules in Node
         env:

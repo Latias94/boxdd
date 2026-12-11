@@ -57,11 +57,20 @@ pub fn native(root: &Path) -> Result {
                 "boxdd",
                 "-p",
                 "boxdd-sys",
-                "--lib",
-                "--tests",
+                "-p",
+                "bevy_boxdd",
             ])
             .args(precision))?;
     }
+
+    run(cargo(root).args(["check", "--workspace", "--all-targets"]))?;
+    run(cargo(root).args([
+        "check",
+        "-p",
+        "bevy_boxdd",
+        "--all-targets",
+        "--all-features",
+    ]))?;
 
     for precision in PRECISION_ARGS {
         panic_abort(root, precision)?;
