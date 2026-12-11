@@ -1,0 +1,312 @@
+use bevy_app::{App, FixedUpdate};
+use bevy_boxdd::{
+    boxdd::{self, JointId, JointType},
+    prelude::*,
+};
+use bevy_ecs::{component::Mutable, prelude::*};
+use bevy_math::Vec2;
+use bevy_transform::components::Transform;
+
+fn scene() -> App {
+    let mut app = App::new();
+    app.add_plugins(BoxddPhysicsPlugin::default().with_gravity(Vec2::ZERO));
+    app
+}
+
+fn physics(app: &App) -> &BoxddPhysicsWorld {
+    app.world().resource::<BoxddPhysicsWorld>()
+}
+
+fn step(app: &mut App) {
+    app.world_mut().run_schedule(FixedUpdate);
+}
+
+fn exercise<J: Component<Mutability = Mutable>>(
+    kind: JointType,
+    make: impl FnOnce(Entity, Entity) -> J,
+    change: impl FnOnce(&mut J),
+    check: impl FnOnce(&boxdd::World, JointId),
+) {
+    let mut app = scene();
+    let a = app.world_mut().spawn(RigidBody::Static).id();
+    let b = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::circle(0.5),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ))
+        .id();
+    let joint = app.world_mut().spawn(make(a, b)).id();
+    step(&mut app);
+    let id = physics(&app)
+        .entity_joint(joint, kind)
+        .expect("native joint on first tick");
+    assert_eq!(physics(&app).joint_entity(id), Some(joint));
+    assert_eq!(physics(&app).world().joint(id).unwrap().joint_type(), kind);
+    change(&mut app.world_mut().get_mut::<J>(joint).unwrap());
+    step(&mut app);
+    assert_eq!(physics(&app).entity_joint(joint, kind), Some(id));
+    check(&physics(&app).world(), id);
+    app.world_mut().entity_mut(joint).remove::<J>();
+    assert!(!physics(&app).world().is_joint_valid(id));
+    assert_eq!(physics(&app).joint_entity(id), None);
+}
+
+#[test]
+fn all_joint_types_create_and_apply_tuning_in_place() {
+    exercise(
+        JointType::Distance,
+        DistanceJoint::new,
+        |joint| {
+            joint.enable_spring = true;
+            joint.spring_hertz = 3.0;
+            joint.rest_length = 1.25;
+            joint.enable_motor = true;
+            joint.max_motor_force = 11.0;
+            joint.target_motor_speed = 0.25;
+            joint.enable_limit = true;
+            joint.min_length = 0.75;
+            joint.max_length = 2.0;
+            joint.lower_spring_force = -20.0;
+            joint.upper_spring_force = 30.0;
+        },
+        |world, id| {
+            let joint = world.distance_joint(id).unwrap();
+            assert_eq!(joint.spring_hertz(), 3.0);
+            assert_eq!(joint.rest_length(), 1.25);
+            assert!(
+                joint.is_spring_enabled() && joint.is_motor_enabled() && joint.is_limit_enabled()
+            );
+            assert_eq!(joint.max_motor_force(), 11.0);
+            assert_eq!(joint.target_motor_speed(), 0.25);
+            assert_eq!(joint.limits(), (0.75, 2.0));
+            assert_eq!(joint.spring_force_range(), (-20.0, 30.0));
+        },
+    );
+
+    exercise(
+        JointType::Revolute,
+        RevoluteJoint::new,
+        |joint| {
+            joint.config.frame_a.anchor = Vec2::Y;
+            joint.enable_limit = true;
+            joint.lower_angle = -0.5;
+            joint.upper_angle = 0.75;
+            joint.enable_motor = true;
+            joint.target_motor_speed = 1.0;
+            joint.max_motor_torque = 12.0;
+            joint.enable_spring = true;
+            joint.target_angle = 0.1;
+            joint.spring_hertz = 2.0;
+        },
+        |world, id| {
+            let joint = world.revolute_joint(id).unwrap();
+            assert_eq!(world.joint(id).unwrap().local_frame_a().p, boxdd::Vec2::Y);
+            assert_eq!(joint.limits(), (-0.5, 0.75));
+            assert!(
+                joint.is_spring_enabled() && joint.is_motor_enabled() && joint.is_limit_enabled()
+            );
+            assert_eq!(joint.spring_hertz(), 2.0);
+            assert_eq!(joint.target_motor_speed(), 1.0);
+        },
+    );
+
+    exercise(
+        JointType::Prismatic,
+        PrismaticJoint::new,
+        |joint| {
+            joint.enable_limit = true;
+            joint.enable_spring = true;
+            joint.enable_motor = true;
+            joint.spring_damping_ratio = 0.45;
+            joint.target_translation = 0.25;
+            joint.lower_translation = -2.0;
+            joint.upper_translation = 2.0;
+            joint.max_motor_force = 10.0;
+        },
+        |world, id| {
+            let joint = world.prismatic_joint(id).unwrap();
+            assert_eq!(joint.limits(), (-2.0, 2.0));
+            assert!(
+                joint.is_spring_enabled() && joint.is_motor_enabled() && joint.is_limit_enabled()
+            );
+            assert_eq!(joint.spring_damping_ratio(), 0.45);
+            assert_eq!(joint.target_translation(), 0.25);
+            assert_eq!(joint.max_motor_force(), 10.0);
+        },
+    );
+
+    exercise(
+        JointType::Wheel,
+        WheelJoint::new,
+        |joint| {
+            joint.enable_spring = true;
+            joint.spring_hertz = 4.0;
+            joint.enable_limit = true;
+            joint.lower_translation = -0.75;
+            joint.upper_translation = 1.0;
+            joint.enable_motor = true;
+            joint.max_motor_torque = 14.0;
+            joint.target_motor_speed = -0.5;
+        },
+        |world, id| {
+            let joint = world.wheel_joint(id).unwrap();
+            assert!(
+                joint.is_spring_enabled() && joint.is_motor_enabled() && joint.is_limit_enabled()
+            );
+            assert_eq!(joint.spring_hertz(), 4.0);
+            assert_eq!(joint.limits(), (-0.75, 1.0));
+            assert_eq!(joint.max_motor_torque(), 14.0);
+            assert_eq!(joint.target_motor_speed(), -0.5);
+        },
+    );
+
+    exercise(
+        JointType::Weld,
+        WeldJoint::new,
+        |joint| {
+            joint.linear_hertz = 5.0;
+            joint.angular_hertz = 6.0;
+            joint.angular_damping_ratio = 0.6;
+            joint.config.force_threshold = 3.0;
+        },
+        |world, id| {
+            let joint = world.weld_joint(id).unwrap();
+            assert_eq!(joint.linear_hertz(), 5.0);
+            assert_eq!(joint.angular_hertz(), 6.0);
+            assert_eq!(joint.angular_damping_ratio(), 0.6);
+            assert_eq!(world.joint(id).unwrap().force_threshold(), 3.0);
+        },
+    );
+
+    exercise(
+        JointType::Motor,
+        MotorJoint::new,
+        |joint| {
+            joint.linear_velocity = Vec2::new(1.0, 0.75);
+            joint.angular_velocity = 0.5;
+            joint.max_velocity_force = 10.0;
+            joint.max_spring_torque = 1.0;
+        },
+        |world, id| {
+            let joint = world.motor_joint(id).unwrap();
+            assert_eq!(joint.linear_velocity(), boxdd::Vec2::new(1.0, 0.75));
+            assert_eq!(joint.angular_velocity(), 0.5);
+            assert_eq!(joint.max_velocity_force(), 10.0);
+            assert_eq!(joint.max_spring_torque(), 1.0);
+        },
+    );
+
+    exercise(
+        JointType::Filter,
+        FilterJoint::new,
+        |joint| joint.config.collide_connected = true,
+        |world, id| assert!(world.joint(id).unwrap().collide_connected()),
+    );
+
+    exercise(
+        JointType::Mover,
+        MoverJoint::new,
+        |joint| {
+            joint.linear_velocity = Vec2::X;
+            joint.max_velocity_force = Vec2::new(10.0, 20.0);
+        },
+        |world, id| {
+            let joint = world.mover_joint(id).unwrap();
+            assert_eq!(joint.linear_velocity(), boxdd::Vec2::X);
+            assert_eq!(joint.max_velocity_force(), boxdd::Vec2::new(10.0, 20.0));
+        },
+    );
+
+    exercise(
+        JointType::Pogo,
+        |a, b| PogoJoint {
+            normal: Vec2::Y,
+            max_compression_force: 20.0,
+            ..PogoJoint::new(a, b)
+        },
+        |joint| {
+            joint.rest_length = 1.5;
+            joint.spring_hertz = 3.5;
+            joint.spring_damping_ratio = 0.75;
+        },
+        |world, id| {
+            let joint = world.pogo_joint(id).unwrap();
+            assert_eq!(joint.rest_length(), 1.5);
+            assert_eq!(joint.spring_hertz(), 3.5);
+            assert_eq!(joint.spring_damping_ratio(), 0.75);
+        },
+    );
+
+    exercise(
+        JointType::MotionLock,
+        MotionLockJoint::new,
+        |joint| {
+            joint.lock_linear_x = true;
+            joint.lock_linear_y = true;
+        },
+        |world, id| {
+            let joint = world.motion_lock_joint(id).unwrap();
+            assert!(joint.lock_linear_x() && joint.lock_linear_y());
+        },
+    );
+}
+
+#[test]
+fn joints_wait_for_endpoints_and_replace_only_when_the_binding_changes() {
+    let mut app = scene();
+    let a = app.world_mut().spawn(RigidBody::Static).id();
+    let b = app.world_mut().spawn_empty().id();
+    let joint = app
+        .world_mut()
+        .spawn(DistanceJoint::new(a, b).with_local_anchors(Vec2::X, Vec2::ZERO))
+        .id();
+    step(&mut app);
+    assert!(
+        physics(&app)
+            .entity_joint(joint, JointType::Distance)
+            .is_none()
+    );
+    app.world_mut()
+        .entity_mut(b)
+        .insert((RigidBody::Dynamic, Transform::from_xyz(2.0, 0.0, 0.0)));
+    step(&mut app);
+    let physics_world = physics(&app);
+    let id = physics_world
+        .entity_joint(joint, JointType::Distance)
+        .unwrap();
+    let config = JointConfig::at_world_anchor(physics_world, a, b, Vec2::X, Vec2::Y).unwrap();
+    assert_eq!(config.frame_a.anchor, Vec2::X);
+    assert!((config.frame_a.angle - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+    app.world_mut().entity_mut(b).remove::<RigidBody>();
+    assert!(
+        physics(&app)
+            .entity_joint(joint, JointType::Distance)
+            .is_none()
+    );
+    assert!(!physics(&app).world().is_joint_valid(id));
+    app.world_mut().entity_mut(b).insert(RigidBody::Dynamic);
+    step(&mut app);
+    let new = physics(&app)
+        .entity_joint(joint, JointType::Distance)
+        .unwrap();
+    assert_ne!(id, new);
+    let c = app.world_mut().spawn(RigidBody::Static).id();
+    app.world_mut()
+        .get_mut::<DistanceJoint>(joint)
+        .unwrap()
+        .config
+        .body_a = c;
+    step(&mut app);
+    let physics_world = physics(&app);
+    let latest = physics_world
+        .entity_joint(joint, JointType::Distance)
+        .unwrap();
+    let world = physics_world.world();
+    assert!(!world.is_joint_valid(new));
+    assert_eq!(
+        world.joint(latest).unwrap().body_a(),
+        physics_world.entity_body(c).unwrap()
+    );
+}
