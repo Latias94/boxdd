@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "bevy_boxdd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bevy_app",
  "bevy_color",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "boxdd"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "boxdd-sys",
  "bytemuck",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "boxdd-abi-probe"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "boxdd-sys",
  "cc",
@@ -862,14 +862,14 @@ dependencies = [
 
 [[package]]
 name = "boxdd-panic-abort-probe"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "boxdd",
 ]
 
 [[package]]
 name = "boxdd-sys"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bindgen",
  "cc",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "boxdd-wasm-smoke"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "boxdd",
 ]
@@ -2783,7 +2783,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xtask"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "toml",
 ]

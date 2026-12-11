@@ -4,7 +4,7 @@
 [![Docs.rs](https://docs.rs/boxdd/badge.svg)](https://docs.rs/boxdd)
 [![CI](https://github.com/Latias94/boxdd/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/boxdd/actions/workflows/ci.yml)
 
-`boxdd` provides safe Rust bindings for Box2D on native targets and WebAssembly. This checkout documents the upcoming 0.7 API and builds unmodified Box2D 3.3-dev sources from revision `1b7aa84014e40caeb90cd80523d08f1473a2ebbc`. [Breaking changes](CHANGELOG.md#07-breaking-changes)
+`boxdd` provides safe Rust bindings for Box2D on native targets and WebAssembly. Version 0.7 builds unmodified Box2D 3.3-dev sources from revision `1b7aa84014e40caeb90cd80523d08f1473a2ebbc`. [Breaking changes](CHANGELOG.md#07-breaking-changes)
 
 - `boxdd` owns worlds and exposes safe APIs for bodies, shapes, joints, queries, events, and callbacks. [API docs](https://docs.rs/boxdd)
 - `boxdd-sys` builds the vendored engine and exposes its raw C API in both precisions. [Build details](boxdd-sys/README.md)

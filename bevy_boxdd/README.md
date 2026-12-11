@@ -4,7 +4,7 @@ Headless Bevy 0.19 integration for Box2D 3.3-dev. The default configuration uses
 
 ## Quick Start
 
-This guide targets the upcoming 0.7 API on `refactor/box2d-renovation`. The example assumes the `boxdd` checkout, including its initialized Box2D submodule, is next to your app. Add the Bevy crates below to run it. After release, use `bevy_boxdd = "0.7"`.
+This guide targets the 0.7 API. When developing against a repository checkout (with its Box2D submodule initialized), depend on the crate by path; once published, use `bevy_boxdd = "0.7"`. Add the Bevy crates below to run the example.
 
 ```toml
 [dependencies]

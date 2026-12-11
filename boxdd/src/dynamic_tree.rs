@@ -131,9 +131,8 @@ impl DynamicTree {
     /// Insert a proxy with the given bounds, category bits, and application data.
     pub fn create_proxy(&mut self, aabb: Aabb, category_bits: u64, user_data: u64) -> TreeProxyId {
         assert!(valid_proxy_bounds(aabb), "invalid proxy bounds");
-        let raw = NEXT_PROXY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("tree proxy ID space exhausted");
+        let raw = NEXT_PROXY_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(raw != 0 && raw != u64::MAX, "tree proxy ID space exhausted");
         let id = TreeProxyId(NonZeroU64::new(raw).expect("tree proxy IDs start at one"));
         self.insert_proxy(id, aabb, category_bits, user_data);
         self.needs_rebuild = true;
